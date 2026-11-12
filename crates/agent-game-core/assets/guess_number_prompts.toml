@@ -34,6 +34,18 @@ in_progress = """
 
 🎮 **游戏进行中**。调用 guess_number_guess(number=N) 继续。"""
 
+# `state` 专用：明确说这是当前快照。
+#
+# `guess` 返回的第一行是"我刚猜的那一手"，`state` 若复用同一模板，
+# 读者会以为又猜了一次同一个数。
+state_in_progress = """
+📋 **当前状态**（这是快照，你刚才没有猜）
+已猜 {count} 次，最近一手: {last_number} → {hint}
+剩余 {remaining} 次 | 范围 {min_num}-{max_num}
+历史: {history}
+
+🎮 **游戏进行中**。调用 guess_number_guess(number=N) 继续。"""
+
 in_progress_first = """
 剩余 {remaining} 次 | 范围 {min_num}-{max_num}
 

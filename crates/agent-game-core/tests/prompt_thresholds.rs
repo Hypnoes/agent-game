@@ -613,3 +613,69 @@ fn join_with_an_empty_token_is_treated_as_a_new_player() {
 
     assert_eq!(engine.players().len(), 1);
 }
+
+// ═══════════════════════════════════════════
+// 猜数字：state 与 guess 的文案必须分得开
+// ═══════════════════════════════════════════
+
+/// `state` 是"再看一眼局面"，`guess` 是"我刚猜了一手"。
+///
+/// 两条路径共用 `in_progress` 模板时，`state` 的第一行会是
+/// `第 1 次: 42 → 太高`——读者会以为又猜了一次同一个数。
+/// 实测反馈原话：「读起来像'又猜了一次 75'，其实是状态快照」。
+#[test]
+fn the_state_prompt_does_not_look_like_a_fresh_guess() {
+    let mut engine = GuessNumberEngine::new(&CreateParams::default(), &Config::default()).unwrap();
+    let target = engine.target();
+    let wrong = if target == 1 { 2 } else { 1 };
+    let mut raw = serde_json::Map::new();
+    raw.insert("number".to_owned(), Value::from(wrong));
+    let after_guess = engine
+        .handle_action("guess", ActionParams::new(raw))
+        .unwrap()
+        .prompt;
+
+    let after_state = engine
+        .handle_action("state", ActionParams::default())
+        .unwrap()
+        .prompt;
+
+    // 边界：两者不能逐字相同，否则 state 复用了 guess 的即时反馈。
+    assert_ne!(
+        after_guess, after_state,
+        "state 不该复用 guess 的即时反馈文案"
+    );
+    assert!(
+        after_state.contains("当前状态"),
+        "state 必须自报是快照: {after_state}"
+    );
+    assert!(
+        !after_state.contains(&format!("第 1 次: {wrong} →")),
+        "state 不该摆出\"第 N 次\"的猜测口吻: {after_state}"
+    );
+    // 但猜测历史本身仍要完整给出——快照不是"什么都不说"。
+    assert!(after_state.contains(&wrong.to_string()), "{after_state}");
+}
+
+/// 已结束的对局，`state` 与终局提示应当一致（那时"结果"就是状态）。
+#[test]
+fn the_state_prompt_after_a_win_shows_the_same_result() {
+    let mut engine = GuessNumberEngine::new(&CreateParams::default(), &Config::default()).unwrap();
+    let target = engine.target();
+    let mut raw = serde_json::Map::new();
+    raw.insert("number".to_owned(), Value::from(target));
+    engine
+        .handle_action("guess", ActionParams::new(raw))
+        .unwrap();
+    assert_eq!(engine.phase(), "won");
+
+    let after_win = engine.player_view(None).unwrap().prompt;
+    let after_state = engine
+        .handle_action("state", ActionParams::default())
+        .unwrap()
+        .prompt;
+    assert_eq!(
+        after_win, after_state,
+        "赢了之后 state 与终局提示应当是同一份"
+    );
+}

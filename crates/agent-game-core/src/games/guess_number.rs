@@ -435,6 +435,38 @@ impl GuessNumberEngine {
             .join("\n")
     }
 
+    /// `state` 动作的提示词：明确说这是**当前快照**，不是"刚猜了一手"。
+    ///
+    /// 刚猜完的反馈由 `in_progress` 给，第一行就是刚那一手的结果；`state` 复用
+    /// 它会让读者以为又猜了一次同一个数。已结束的对局仍用 `build_prompt`
+    /// ——那时"结果"本身就是状态。
+    fn build_state_prompt(&self) -> String {
+        if self.phase != Phase::InProgress {
+            return self.build_prompt();
+        }
+        let history: Vec<i64> = self.guesses.iter().map(|guess| guess.number).collect();
+        match self.guesses.last() {
+            Some(last) => self.render(
+                "state_in_progress",
+                &Ctx::new()
+                    .with("count", self.guess_count)
+                    .with("last_number", last.number)
+                    .with("hint", last.result.hint())
+                    .with("remaining", self.max_attempts - self.guess_count)
+                    .with("min_num", self.min)
+                    .with("max_num", self.max)
+                    .with("history", history),
+            ),
+            None => self.render(
+                "in_progress_first",
+                &Ctx::new()
+                    .with("remaining", self.max_attempts)
+                    .with("min_num", self.min)
+                    .with("max_num", self.max),
+            ),
+        }
+    }
+
     fn build_prompt(&self) -> String {
         let history: Vec<i64> = self.guesses.iter().map(|guess| guess.number).collect();
         let guess_list = self.guess_list();
@@ -590,7 +622,14 @@ impl GameEngine for GuessNumberEngine {
                 self.guess(raw)?;
                 self.player_view(None)
             }
-            "state" => self.player_view(None),
+            "state" => {
+                // `state` 是"再看一眼现在的局面"，不是"我刚猜了一手"。
+                // 两条路径共用 `in_progress` 模板时，state 的第一行会变成
+                // `第 2 次: 75 → 太高`，读起来像又猜了一次。
+                let mut view = self.player_view(None)?;
+                view.prompt = self.build_state_prompt();
+                Ok(view)
+            }
             other => Err(EngineError::UnknownAction(other.to_owned())),
         }
     }

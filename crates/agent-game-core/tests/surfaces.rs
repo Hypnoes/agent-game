@@ -634,7 +634,15 @@ fn each_engine_exposes_its_own_prompt_set() {
     names.sort();
     assert_eq!(
         names,
-        vec!["in_progress", "in_progress_first", "lost", "won"]
+        vec![
+            "in_progress",
+            "in_progress_first",
+            "lost",
+            // `state` 的快照文案与 `guess` 的即时反馈分开：共用 `in_progress`
+            // 会让 `state` 读起来像"又猜了一次"。
+            "state_in_progress",
+            "won"
+        ]
     );
 
     let (dice, _) = dice_engine();
