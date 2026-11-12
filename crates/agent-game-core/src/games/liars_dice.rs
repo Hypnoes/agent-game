@@ -1048,10 +1048,12 @@ impl LiarsDiceEngine {
 
         match self.phase {
             Phase::Finished => {
+                // 走 `player_name()` 而不是直接读 `player.name`：重名时它会给
+                // 补上 `#index`。这里写裸名字会让标题行「X 获胜」与下面的
+                // 「出局: Y#0」处于两种命名风格，读者仍然对不上号。
                 let winner = self
                     .winner
-                    .and_then(|index| self.players.get(index))
-                    .map_or("?", |player| player.name.as_str());
+                    .map_or_else(|| "?".to_owned(), |index| self.player_name(index));
                 // 终局视图允许公开全场骰子：对局已结束，`private` 里的
                 // `all_dice` 本来就是给复盘用的。这里的 `{all_dice}` 与它同源。
                 let last_call_str = self.last_bid().map_or_else(

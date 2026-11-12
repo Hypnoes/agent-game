@@ -669,6 +669,15 @@ fn duplicate_names_get_an_index_suffix_in_the_final_prompt() {
         prompt.contains("opponent#0") && prompt.contains("opponent#1"),
         "重名玩家必须带上各自的 index: {prompt}"
     );
+    // 标题行「X 获胜」也必须带后缀，否则与下面的「出局: Y#0」是两种命名风格。
+    assert!(
+        !prompt.contains("获胜！\n出局") || !prompt.contains("！opponent 获胜"),
+        "标题行也要带 index: {prompt}"
+    );
+    assert!(
+        prompt.contains("opponent#") && prompt.contains("获胜"),
+        "获胜者名字必须带 index: {prompt}"
+    );
     // 「X 开了 X 的盅」这种读起来像自开自盅的句子不能再出现。
     assert!(
         !prompt.contains("opponent 开了 opponent 的盅"),
