@@ -25,8 +25,18 @@ use crate::state::AppState;
 /// 属于它自己，两个 app 实例不能共用同一个服务对象。
 pub fn router(state: &AppState) -> Router<AppState> {
     let manager = Arc::clone(&state.manager);
+    // 缓存必须挂在**服务**上，不能每个连接造一份：无状态客户端（不发
+    // `initialize`、不带 `Mcp-Session-Id` 的 modern 请求）根本没有"连接"，
+    // 每次 `tools/call` 都会走一次工厂。缓存若在工厂里新建，`guess_number_start`
+    // 建的那一局在下一个请求里就找不到了。
+    let cache = Arc::new(agent_game_server_mcp::SessionCache::default());
     let service = StreamableHttpService::new(
-        move || Ok(AgentGameServer::new(Arc::clone(&manager))),
+        move || {
+            Ok(AgentGameServer::with_cache(
+                Arc::clone(&manager),
+                Arc::clone(&cache),
+            ))
+        },
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             // 会话模式：`Mcp-Session-Id` 是连接级缓存键（身份只来自 player_token）。

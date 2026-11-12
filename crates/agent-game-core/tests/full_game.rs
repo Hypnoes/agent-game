@@ -363,8 +363,8 @@ fn join_then_play_produces_a_stable_call_history() {
     play_until_finished(&mut engine, &tokens, &mut rng, false, 400);
 
     // 历史里每条记录都必须能指向一名真实玩家。
-    // 叫数必须是合法值；开盅与超时**根本没有** quantity/face 字段——
-    // 这是枚举相对于"哨兵值 0"的好处：写不出"非叫数却有数量"这种状态。
+    // 每条记录携带的"手牌"都必须是一手真实的叫数：叫数本身、开盅记录里
+    // **被开的那一手**、或超时里被作废的那一手。
     for event in engine.call_history() {
         assert!(
             event.player_idx() < engine.players().len(),
@@ -378,6 +378,8 @@ fn join_then_play_produces_a_stable_call_history() {
                 // 允许为空——这不是缺陷，是设计。
             }
             HistoryEvent::Challenge {
+                caller,
+                quantity,
                 actual,
                 face,
                 message,
@@ -386,17 +388,31 @@ fn join_then_play_produces_a_stable_call_history() {
                 assert!((0..=6).contains(actual), "实际数量越界: {actual}");
                 assert!((1..=6).contains(face), "面值越界: {face}");
                 assert!(!message.is_empty(), "开盅消息不该为空");
+                assert!(*caller < engine.players().len(), "叫数方索引越界: {caller}");
+                assert!(*quantity >= 1, "被开的叫数数量必须 ≥ 1: {quantity}");
             }
             HistoryEvent::TurnTimeout { message, .. } => {
                 assert!(!message.is_empty(), "超时消息不该为空");
             }
         }
-        // 只有叫数才有 quantity/face
-        assert_eq!(
-            event.quantity_and_face().is_some(),
-            matches!(event, HistoryEvent::Bid(_)),
-            "quantity_and_face 应当只对叫数返回 Some: {event:?}"
-        );
+        // 开盅与带作废叫数的超时要能结构化读出那一手；裸超时（轮到他时
+        // 场上还没有叫数）才是 `None`。
+        match event {
+            HistoryEvent::Bid(_) | HistoryEvent::Challenge { .. } => {
+                let (quantity, face) = event
+                    .quantity_and_face()
+                    .unwrap_or_else(|| panic!("这条记录必须有手牌: {event:?}"));
+                assert!(quantity >= 1, "手牌数量必须 ≥ 1: {event:?}");
+                assert!((1..=6).contains(&face), "手牌面值越界: {event:?}");
+            }
+            HistoryEvent::TurnTimeout { voided, .. } => {
+                assert_eq!(
+                    event.quantity_and_face().is_some(),
+                    voided.is_some(),
+                    "超时的 quantity_and_face 是否存在，必须由有没有作废叫数决定: {event:?}"
+                );
+            }
+        }
     }
     let _ = json!({});
 }

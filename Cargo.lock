@@ -50,6 +50,7 @@ version = "0.4.0"
 dependencies = [
  "agent-game-server-core",
  "http",
+ "rand 0.10.3",
  "rmcp",
  "serde_json",
  "tokio",

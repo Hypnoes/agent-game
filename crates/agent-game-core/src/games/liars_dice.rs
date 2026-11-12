@@ -182,14 +182,32 @@ pub enum HistoryEvent {
     /// 某个玩家叫了一次数。
     Bid(Bid),
     /// 某个玩家开了上一手盅。
+    ///
+    /// `player_idx` 是**开盅者**；`caller` 是**被开的那一手是谁叫的**；
+    /// `quantity` 是被开的那一手叫了多少颗。三个字段缺一不可：只看开盅者
+    /// 等于不知道输赢归谁，只看 quantity 等于不知道是谁的手。
+    ///
+    /// 改前这里只有 `{player_idx, actual, face, message}`，"叫了几颗"只活在
+    /// `message` 拼出来的半句"开！(实际 4 个 6)"里，结构化消费者（admin 详情、
+    /// 终局提示）拿不到。
     Challenge {
         player_idx: usize,
+        caller: usize,
+        quantity: i64,
         actual: i64,
         face: i64,
         message: String,
     },
     /// 某个玩家回合超时判负。
-    TurnTimeout { player_idx: usize, message: String },
+    ///
+    /// `voided` 是**本轮作废的那一手叫数**（`None` 表示轮到自己时上家本来
+    /// 没叫，本来就无手可作废）。超时者的这一手本身没有判定，但复盘时要能
+    /// 看出"作废的是谁叫的哪一手"。
+    TurnTimeout {
+        player_idx: usize,
+        voided: Option<Bid>,
+        message: String,
+    },
 }
 
 impl HistoryEvent {
@@ -222,10 +240,85 @@ impl HistoryEvent {
         }
     }
 
-    /// 该条记录的 `(quantity, face)`；非叫数返回 `None`。
+    /// 该条记录携带的 `(quantity, face)` 手牌口径。
+    ///
+    /// - `Bid`：这条叫数本身
+    /// - `Challenge`：**被开的那一手**（开盅者没有叫数，他携带的是对手的手）
+    /// - `TurnTimeout`：本轮被作废的那一手，没有则 `None`
     #[must_use]
     pub fn quantity_and_face(&self) -> Option<(i64, i64)> {
-        self.as_bid().map(|bid| (bid.quantity, bid.face))
+        match self {
+            Self::Bid(bid) => Some((bid.quantity, bid.face)),
+            Self::Challenge { quantity, face, .. } => Some((*quantity, *face)),
+            Self::TurnTimeout { voided, .. } => voided.as_ref().map(|bid| (bid.quantity, bid.face)),
+        }
+    }
+
+    /// 这条记录携带的那一手叫数由谁叫出；没有携带叫数返回 `None`。
+    ///
+    /// - `Bid`：自己
+    /// - `Challenge`：被开的那个人（记在 `caller` 里，见变体文档）
+    /// - `TurnTimeout`：作废那一手的主人；轮到自己时没人叫，`None`
+    #[must_use]
+    pub fn bidder(&self) -> Option<usize> {
+        match self {
+            Self::Bid(bid) => Some(bid.player_idx),
+            Self::Challenge { caller, .. } => Some(*caller),
+            Self::TurnTimeout { voided, .. } => voided.as_ref().map(|bid| bid.player_idx),
+        }
+    }
+
+    /// 开盅判定的结果；不是开盅返回 `None`。
+    #[must_use]
+    pub fn challenge_outcome(&self) -> Option<ChallengeOutcome> {
+        match self {
+            Self::Challenge {
+                quantity,
+                actual,
+                face,
+                ..
+            } => Some(ChallengeOutcome {
+                quantity: *quantity,
+                actual: *actual,
+                face: *face,
+            }),
+            Self::Bid(_) | Self::TurnTimeout { .. } => None,
+        }
+    }
+}
+
+/// 一次开盅的判定：叫的与实际的对比。
+///
+/// 判据只有一条：`actual >= quantity` 时叫数成立（开盅者输），否则叫的人输。
+/// 与 `LiarsDiceEngine::challenge` 共用 [`Self::holds`]，写不出第二份比较。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChallengeOutcome {
+    /// 被开的叫数：多少颗。
+    pub quantity: i64,
+    /// 全场实际有多少颗 `face`（百搭的 1 已计入）。
+    pub actual: i64,
+    /// 被叫的面值。
+    pub face: i64,
+}
+
+impl ChallengeOutcome {
+    /// 叫数是否成立（成立即开盅者输）。
+    #[must_use]
+    pub fn holds(&self) -> bool {
+        self.actual >= self.quantity
+    }
+
+    /// 判定的一句话说明，例如 `叫 4×6，实际 4 颗 6 → 成立`。
+    #[must_use]
+    pub fn verdict(&self) -> String {
+        format!(
+            "叫 {}×{}，实际 {} 颗 {} → {}",
+            self.quantity,
+            self.face,
+            self.actual,
+            self.face,
+            if self.holds() { "成立" } else { "不成立" }
+        )
     }
 }
 
@@ -687,7 +780,14 @@ impl LiarsDiceEngine {
         }
 
         let actual = self.count_face(call.face);
-        let loser = if actual >= call.quantity {
+        let outcome = ChallengeOutcome {
+            quantity: call.quantity,
+            actual,
+            face: call.face,
+        };
+        // 判据只写在一处：`ChallengeOutcome::holds`。这里写第二份比较，
+        // 迟早会和终局提示里的那份对不上——一个说"成立"、一个判输。
+        let loser = if outcome.holds() {
             player_index
         } else {
             call.player_idx
@@ -695,9 +795,22 @@ impl LiarsDiceEngine {
 
         self.call_history.push(HistoryEvent::Challenge {
             player_idx: player_index,
+            caller: call.player_idx,
+            quantity: call.quantity,
             actual,
             face: call.face,
-            message: format!("开！(实际 {actual} 个 {})", call.face),
+            message: format!(
+                "开！{} 叫 {}×{}，实际 {actual} 个 {} → {}",
+                self.player_name(call.player_idx),
+                call.quantity,
+                call.face,
+                call.face,
+                if outcome.holds() {
+                    "成立"
+                } else {
+                    "不成立"
+                }
+            ),
         });
         self.current_call = None;
         self.loser = Some(loser);
@@ -754,11 +867,119 @@ impl LiarsDiceEngine {
         Ok(true)
     }
 
+    /// 逐回合计账：每一手输掉本轮是被谁开的、判定如何、谁掉了什么。
+    ///
+    /// 数据全部来自 `call_history`：`Challenge` 自带被开那一手的
+    /// `quantity/actual/face` 与双方索引，`TurnTimeout` 自带作废的那一手。
+    /// 改前这些字段缺失，这里只能拼出一句"开！(实际 4 个 6)"，看不出叫了几颗。
+    fn settle_events(&self) -> Vec<String> {
+        self.call_history
+            .iter()
+            .filter(|event| !matches!(event, HistoryEvent::Bid(_)))
+            .enumerate()
+            .map(|(round, event)| match event {
+                // 上面的 filter 已经排掉叫数，这里不可达，只是让 match 穷尽。
+                HistoryEvent::Bid(_) => String::new(),
+                HistoryEvent::Challenge {
+                    player_idx, caller, ..
+                } => {
+                    let loser = Self::challenge_loser(*player_idx, *caller, event);
+                    format!(
+                        "{}. {} 开了 {} 的盅：{}。输家 {}",
+                        round + 1,
+                        self.player_name(*player_idx),
+                        self.player_name(*caller),
+                        event
+                            .challenge_outcome()
+                            .map_or_else(|| "判定缺失".to_owned(), |outcome| outcome.verdict()),
+                        self.player_name(loser)
+                    )
+                }
+                HistoryEvent::TurnTimeout {
+                    player_idx, voided, ..
+                } => format!(
+                    "{}. {} 回合超时；本轮作废的那一手: {}",
+                    round + 1,
+                    self.player_name(*player_idx),
+                    voided.as_ref().map_or_else(
+                        || "无（轮到他时场上还没有叫数）".to_owned(),
+                        |bid| format!(
+                            "{} 叫 {}×{}（没有判定）",
+                            self.player_name(bid.player_idx),
+                            bid.quantity,
+                            bid.face
+                        )
+                    )
+                ),
+            })
+            .collect()
+    }
+
+    /// 一次开盅的输家：判定成立 → 开盅者输；不成立 → 叫的人输。
+    ///
+    /// 与 `challenge()` 里的 `if outcome.holds() {...}` 是同一份判据：
+    /// `holds()` 只有一处实现，输家选择也只有一处。
+    fn challenge_loser(challenger: usize, caller: usize, event: &HistoryEvent) -> usize {
+        match event.challenge_outcome() {
+            Some(outcome) if outcome.holds() => challenger,
+            Some(_) => caller,
+            None => challenger,
+        }
+    }
+
+    /// 每个玩家的终局状态：还剩几颗骰子、是否在场上。
+    ///
+    /// 这里是**真实状态**（`player.dice` / `player.alive`），不是从历史推的；
+    /// `settle_events` 是历史推的。两边对不上就说明掉骰规则与历史记录分叉了。
+    fn standings(&self) -> Vec<String> {
+        self.players
+            .iter()
+            .enumerate()
+            .map(|(index, player)| {
+                format!(
+                    "- {}. {}：剩 {} 颗骰子{}",
+                    index,
+                    player.name,
+                    player.dice.len(),
+                    if player.is_alive() {
+                        ""
+                    } else {
+                        "（已出局）"
+                    }
+                )
+            })
+            .collect()
+    }
+
+    /// 最后一条有判定意义的记录（开盅或超时）；没有则 `None`。
+    fn last_settled_event(&self) -> Option<&HistoryEvent> {
+        self.call_history
+            .iter()
+            .rev()
+            .find(|event| !matches!(event, HistoryEvent::Bid(_)))
+    }
+
+    /// 最后一次叫数；没有则 `None`。
+    fn last_bid(&self) -> Option<&Bid> {
+        self.call_history
+            .iter()
+            .rev()
+            .find_map(HistoryEvent::as_bid)
+    }
+
+    /// 最后一次开盅；没有则 `None`。终局提示里的"判定"取自它。
+    fn last_challenge(&self) -> Option<&HistoryEvent> {
+        self.call_history
+            .iter()
+            .rev()
+            .find(|event| event.challenge_outcome().is_some())
+    }
+
     fn build_public_view(&self) -> Value {
         let current_call = self.current_call.as_ref().map(|call| {
             serde_json::json!({
                 "player": call.player_idx,
-                "player_name": self.players.get(call.player_idx).map_or("?", |p| p.name.as_str()),
+                "player_name": self.player_name(call.player_idx),
                 "quantity": call.quantity,
                 "face": call.face,
             })
@@ -773,9 +994,9 @@ impl LiarsDiceEngine {
             "dice_per_player": self.dice_per_player,
             "call_history": self.call_history.iter().map(|event| {
                 let idx = event.player_idx();
-                // 非叫数（开盅、超时）没有 quantity/face，序列化成 0 ——
-                // 这是**对外 JSON 契约**的一部分，改前用哨兵值也是 0，
-                // 所以下游（admin 页面、Agent prompt）看到的东西不变。
+                // 没有手牌的记录（没赶上叫数就超时的回合）序列化成 0 ——
+                // 这是**对外 JSON 契约**的一部分，改前用哨兵值也是 0。
+                // 开盅记录携带的是**被开那一手**的 quantity/face 与开盅者。
                 let (quantity, face) = event.quantity_and_face().unwrap_or((0, 0));
                 serde_json::json!({
                     "player": idx,
@@ -783,6 +1004,11 @@ impl LiarsDiceEngine {
                     "quantity": quantity,
                     "face": face,
                     "message": event.message(),
+                    "actual": event.challenge_outcome().map(|outcome| outcome.actual),
+                    "bidder": event.bidder(),
+                    "bidder_name": event.bidder().map_or(Value::Null, |index| {
+                        Value::String(self.player_name(index).to_owned())
+                    }),
                 })
             }).collect::<Vec<_>>(),
         })
@@ -791,12 +1017,13 @@ impl LiarsDiceEngine {
     fn build_prompt(&self, player_index: Option<usize>) -> String {
         let wait_budget = self.block_budget.as_secs_f64();
         let turn_timeout = self.turn_timeout.as_secs_f64();
-        // 两个读数必须来自同一个时间基准：`waited` 是整秒（"已思考 45 秒"），
-        // `remaining` 是倒计时（"只剩 15 秒"）。若在两次 `elapsed()` 之间取，
-        // 二者之和会差 1，提示词自己就前后矛盾。
+        // 两个读数必须来自同一次 `elapsed()`：`waited` 是整秒（"已思考 45 秒"），
+        // `remaining` 是倒计时（"只剩 15 秒"）。分两次取会让二者之和差 1 秒，
+        // 提示词自己就前后矛盾——子代理看到的"剩余 59 秒 / 60 秒"来回跳就是
+        // 这一类。倒计时的秒数也只用 `turn_timeout` 算，不引入第二个来源。
         let elapsed = self.last_action.elapsed().as_secs();
         let waited = elapsed;
-        let remaining = (self.turn_timeout.as_secs().saturating_sub(elapsed)) as f64;
+        let remaining = self.turn_timeout.as_secs().saturating_sub(elapsed);
 
         match self.phase {
             Phase::Finished => {
@@ -804,10 +1031,70 @@ impl LiarsDiceEngine {
                     .winner
                     .and_then(|index| self.players.get(index))
                     .map_or("?", |player| player.name.as_str());
+                // 终局视图允许公开全场骰子：对局已结束，`private` 里的
+                // `all_dice` 本来就是给复盘用的。这里的 `{all_dice}` 与它同源。
+                let last_call_str = self.last_bid().map_or_else(
+                    || "（没有叫数就结束了）".to_owned(),
+                    |bid| {
+                        format!(
+                            "{} 叫 {}×{}",
+                            self.player_name(bid.player_idx),
+                            bid.quantity,
+                            bid.face
+                        )
+                    },
+                );
+                let verdict = self.last_challenge().map_or_else(
+                    || "无开盅（对局因超时结束）".to_owned(),
+                    |event| {
+                        let challenger = self.player_name(event.player_idx());
+                        let verdict_text = event
+                            .challenge_outcome()
+                            .map_or_else(|| "判定缺失".to_owned(), |outcome| outcome.verdict());
+                        let loser = match event {
+                            HistoryEvent::Challenge {
+                                player_idx, caller, ..
+                            } => Self::challenge_loser(*player_idx, *caller, event),
+                            // `last_challenge` 只返回开盅记录，这里不可达；
+                            // 给 `usize::MAX` 让 `player_name` 的兜底生效。
+                            HistoryEvent::Bid(_) | HistoryEvent::TurnTimeout { .. } => usize::MAX,
+                        };
+                        format!(
+                            "{challenger} 开盅；{verdict_text}；输家 {}",
+                            self.player_name(loser)
+                        )
+                    },
+                );
+                let last_event = self.last_settled_event().map_or_else(
+                    || "无消长（对局没有经过任何一轮判负）".to_owned(),
+                    |event| {
+                        format!(
+                            "{}：{}",
+                            self.player_name(event.player_idx()),
+                            event.message()
+                        )
+                    },
+                );
+                let losers = self
+                    .players
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, player)| !player.is_alive())
+                    .map(|(index, _)| self.player_name(index).to_owned())
+                    .collect::<Vec<_>>()
+                    .join("、");
                 self.render(
                     "finished",
                     &Ctx::new()
                         .with("winner", winner)
+                        .with(
+                            "losers",
+                            if losers.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                losers
+                            },
+                        )
                         .with(
                             "all_dice",
                             self.players
@@ -815,13 +1102,11 @@ impl LiarsDiceEngine {
                                 .map(|p| p.dice.clone())
                                 .collect::<Vec<_>>(),
                         )
-                        .with(
-                            "call_history",
-                            self.call_history
-                                .iter()
-                                .filter_map(HistoryEvent::quantity_and_face)
-                                .collect::<Vec<_>>(),
-                        ),
+                        .with("call_history", self.settle_events().join("\n"))
+                        .with("last_call", last_call_str)
+                        .with("verdict", verdict)
+                        .with("last_event", last_event)
+                        .with("standings", self.standings().join("\n")),
                 )
             }
             Phase::Waiting => self.render(
@@ -837,9 +1122,11 @@ impl LiarsDiceEngine {
                     return String::new();
                 };
                 if self.current_turn != index {
-                    // 不是我的回合：只描述两件确定的事——对手的回合进行了多久、
-                    // 一次 state 调用最多挂起多久。视图层不知道"这一次调用等了多久"
-                    // （立即返回的 GET 与挂满预算的 state 走同一条渲染路径）。
+                    // 不是我的回合：只描述视图里**确实发生过**的事——对手的回合
+                    // 走到哪一步、当前叫数是什么。一次 `state` 调用会挂起多久属于
+                    // state 工具自己的语义（工具描述里写了），而且这条渲染路径
+                    // 同时服务"挂满 55 秒的 state"与"立刻返回的 GET"，放在正文里
+                    // 就会在后者上描述一个没有发生的行为。
                     let current_player = self
                         .players
                         .get(self.current_turn)
@@ -857,9 +1144,17 @@ impl LiarsDiceEngine {
                             &Ctx::new().with("remaining_time", remaining as i64),
                         );
                     }
+                    // `call_str` 自带"谁叫的"：没有叫数时写"无"，不拼出一个空的叫数方。
                     let call_str = self.current_call.as_ref().map_or_else(
-                        || "无".to_owned(),
-                        |call| format!("{}×{}", call.quantity, call.face),
+                        || "无（本回合还没人叫数）".to_owned(),
+                        |call| {
+                            format!(
+                                "{}×{}（{} 叫的）",
+                                call.quantity,
+                                call.face,
+                                self.player_name(call.player_idx)
+                            )
+                        },
                     );
                     return self.render(
                         "not_your_turn",
@@ -876,9 +1171,7 @@ impl LiarsDiceEngine {
                             .with("patience", patience)
                             .with("call_str", call_str)
                             .with("dice", self.players[index].dice.clone())
-                            .with("player_index", index)
-                            .with("elapsed", waited as i64)
-                            .with("wait_budget", wait_budget),
+                            .with("player_index", index),
                     );
                 }
 
@@ -1090,13 +1383,14 @@ impl GameEngine for LiarsDiceEngine {
 
             // 超时与开盅同样是"输掉本轮"：本轮叫数必须清零。留着上一手的叫数，
             // 下家既不能加码（可能已超过场上骰子总数）也不能弃权，只能替别人开盅。
-            if self.current_call.is_some() {
+            // 作废的那一手要记进历史：`current_call` 清掉之后它就是唯一的复盘依据了。
+            if let Some(voided) = self.current_call.take() {
                 self.call_history.push(HistoryEvent::TurnTimeout {
                     player_idx: loser,
+                    voided: Some(voided),
                     message: "超时判负（本轮作废）".to_owned(),
                 });
             }
-            self.current_call = None;
 
             if !self.eliminate(loser)? {
                 self.current_turn = self.next_alive_index(loser);
@@ -1694,7 +1988,15 @@ mod tests {
             matches!(last, HistoryEvent::TurnTimeout { .. }),
             "超时应当记一条 TurnTimeout，实际: {last:?}"
         );
-        assert_eq!(last.quantity_and_face(), None, "超时不是叫数");
+        assert!(
+            last.as_bid().is_none(),
+            "超时不是叫数：它携带的是**被作废的那一手**"
+        );
+        assert_eq!(
+            last.quantity_and_face(),
+            Some((2, 3)),
+            "作废的那一手是 P0 叫的 2×3，要能结构化读出"
+        );
         assert!(last.message().contains("超时判负"), "{}", last.message());
     }
 
@@ -1801,10 +2103,14 @@ mod tests {
     fn not_your_turn_prompt_does_not_claim_the_caller_waited() {
         let (mut engine, _tokens) = started(2, 3);
         engine.current_turn = 1;
-        engine.last_action = Instant::now();
+        engine.set_last_action(Instant::now());
         let view = engine.player_view(Some(0)).unwrap();
         assert!(!view.prompt.contains("你已等待"), "{}", view.prompt);
-        assert!(view.prompt.contains("最多挂起"), "{}", view.prompt);
+        // "state 调用会挂起多久"是 state 工具自己的语义。这条渲染路径同样服务
+        // 立即返回的 GET，正文里写它就是在描述一个没有发生的行为。
+        assert!(!view.prompt.contains("最多挂起"), "{}", view.prompt);
+        assert!(!view.prompt.contains("挂起"), "{}", view.prompt);
+        assert!(view.prompt.contains("刚刚"), "{}", view.prompt);
     }
 
     // ── 视图 ──
@@ -1897,45 +2203,69 @@ mod tests {
         let bid = HistoryEvent::Bid(Bid::new(2, 3, 4, "x".to_owned()));
         let challenge = HistoryEvent::Challenge {
             player_idx: 1,
+            caller: 0,
+            quantity: 4,
             actual: 5,
             face: 6,
             message: "开".to_owned(),
         };
         let timeout = HistoryEvent::TurnTimeout {
             player_idx: 0,
+            voided: None,
             message: "超时".to_owned(),
         };
 
         assert_eq!(bid.player_idx(), 2);
-        assert_eq!(challenge.player_idx(), 1);
+        assert_eq!(challenge.player_idx(), 1, "开盅记录的玩家是**开盅者**");
         assert_eq!(timeout.player_idx(), 0);
     }
 
-    /// 只有 `Bid` 有 quantity/face；另外两个变体必须是 `None`。
+    /// `quantity_and_face` 的手牌口径：叫数自己、开盅记录携带**被开那一手**、
+    /// 超时携带**被作废的那一手**。
     ///
-    /// 请守住"枚举相对于哨兵值"这件事：改前用 `quantity == 0` 表示非叫数，
-    /// 于是"非叫数却有数量"这种状态是写不出来的——现在由类型保证。
+    /// 这条守的是"开盅记录必须带上叫了多少颗"——改前 `Challenge` 没有
+    /// `quantity` 字段，`quantity_and_face()` 对它返回 `None`，开盅之后
+    /// 结构化信息就只剩一句 slogan 了。
     #[test]
-    fn only_bids_carry_quantity_and_face() {
+    fn quantity_and_face_reports_the_hand_each_event_carries() {
         let bid = HistoryEvent::Bid(Bid::new(0, 3, 4, "x".to_owned()));
         assert_eq!(bid.quantity_and_face(), Some((3, 4)));
         assert!(bid.as_bid().is_some());
 
         let challenge = HistoryEvent::Challenge {
             player_idx: 1,
+            caller: 0,
+            quantity: 4,
             actual: 5,
             face: 6,
             message: "开".to_owned(),
         };
-        assert_eq!(challenge.quantity_and_face(), None);
-        assert!(challenge.as_bid().is_none());
+        assert_eq!(
+            challenge.quantity_and_face(),
+            Some((4, 6)),
+            "开盅记录必须报出被开的那一手"
+        );
+        assert!(
+            challenge.as_bid().is_none(),
+            "开盅仍然不是叫数——`as_bid` 只认 Bid"
+        );
 
-        let timeout = HistoryEvent::TurnTimeout {
+        // 没有作废叫数的超时（轮到第一个人时就超时了）
+        let bare_timeout = HistoryEvent::TurnTimeout {
             player_idx: 0,
+            voided: None,
             message: "超时".to_owned(),
         };
-        assert_eq!(timeout.quantity_and_face(), None);
-        assert!(timeout.as_bid().is_none());
+        assert_eq!(bare_timeout.quantity_and_face(), None);
+        assert!(bare_timeout.as_bid().is_none());
+
+        // 有作废叫数的超时：作废的那一手就是它携带的手牌
+        let voiding_timeout = HistoryEvent::TurnTimeout {
+            player_idx: 0,
+            voided: Some(Bid::new(2, 5, 3, "上家叫的".to_owned())),
+            message: "超时".to_owned(),
+        };
+        assert_eq!(voiding_timeout.quantity_and_face(), Some((5, 3)));
     }
 
     /// 每个变体的 `message()` 都要能取到自己的文字。
@@ -1948,6 +2278,8 @@ mod tests {
         assert_eq!(
             HistoryEvent::Challenge {
                 player_idx: 0,
+                caller: 1,
+                quantity: 1,
                 actual: 1,
                 face: 2,
                 message: "开".to_owned(),
@@ -1958,6 +2290,7 @@ mod tests {
         assert_eq!(
             HistoryEvent::TurnTimeout {
                 player_idx: 0,
+                voided: None,
                 message: "超时".to_owned(),
             }
             .message(),

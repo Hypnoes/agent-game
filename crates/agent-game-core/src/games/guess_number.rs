@@ -408,42 +408,81 @@ impl GuessNumberEngine {
         Ok(())
     }
 
+    /// 当前还剩几次机会。
+    ///
+    /// 只有一份算式：提示词、`player_view` 的 `remaining`、终局复盘都读它。
+    /// 三处各写一遍 `max_attempts - guess_count` 时，改其中一处就会得到
+    /// "进行中说还剩 3 次、结束时说用完了"这种自相矛盾。
+    #[must_use]
+    pub fn remaining(&self) -> i64 {
+        self.max_attempts.saturating_sub(self.guess_count)
+    }
+
+    /// 逐次猜测的复盘文本：`1. 50 → 太低 ↑` 一行一猜。
+    ///
+    /// 只列数字的历史看不出"为什么越猜越偏"，而复盘的全部价值就在这里。
+    fn guess_list(&self) -> String {
+        if self.guesses.is_empty() {
+            return "（没有猜测记录）".to_owned();
+        }
+        self.guesses
+            .iter()
+            .enumerate()
+            .map(|(index, guess)| {
+                format!("{}. {} → {}", index + 1, guess.number, guess.result.hint())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn build_prompt(&self) -> String {
+        let history: Vec<i64> = self.guesses.iter().map(|guess| guess.number).collect();
+        let guess_list = self.guess_list();
         match self.phase {
             Phase::Won => {
-                let last = self.guesses.last().map_or(0, |guess| guess.number);
+                // 猜对了：目标就是最后一猜。四项一起给——目标号、猜了几次、
+                // 最后猜的什么、还省下几次。改前只有"答案就是 X"与"共用了 N 次"，
+                // 看不出这一路猜得怎么样。
                 self.render(
                     "won",
                     &Ctx::new()
-                        .with("last_guess", last)
-                        .with("count", self.guess_count),
-                )
-            }
-            Phase::Lost => {
-                let history: Vec<i64> = self.guesses.iter().map(|guess| guess.number).collect();
-                self.render(
-                    "lost",
-                    &Ctx::new()
-                        .with("max_attempts", self.max_attempts)
                         .with("target", self.target)
-                        .with("history", history),
+                        .with("last_guess", self.target)
+                        .with("count", self.guess_count)
+                        .with("max_attempts", self.max_attempts)
+                        .with("remaining", self.remaining())
+                        .with("min_num", self.min)
+                        .with("max_num", self.max)
+                        .with("history", history)
+                        .with("guess_list", guess_list),
                 )
             }
-            Phase::InProgress => match self.guesses.last() {
-                Some(last) => {
-                    let history: Vec<i64> = self.guesses.iter().map(|g| g.number).collect();
-                    self.render(
-                        "in_progress",
-                        &Ctx::new()
-                            .with("count", self.guess_count)
-                            .with("last_number", last.number)
-                            .with("hint", last.result.hint())
-                            .with("remaining", self.max_attempts - self.guess_count)
-                            .with("min_num", self.min)
-                            .with("max_num", self.max)
-                            .with("history", history),
+            Phase::Lost => self.render(
+                "lost",
+                &Ctx::new()
+                    .with("max_attempts", self.max_attempts)
+                    .with("target", self.target)
+                    .with("count", self.guess_count)
+                    .with("remaining", self.remaining())
+                    .with(
+                        "last_guess",
+                        self.guesses.last().map_or(0, |guess| guess.number),
                     )
-                }
+                    .with("history", history)
+                    .with("guess_list", guess_list),
+            ),
+            Phase::InProgress => match self.guesses.last() {
+                Some(last) => self.render(
+                    "in_progress",
+                    &Ctx::new()
+                        .with("count", self.guess_count)
+                        .with("last_number", last.number)
+                        .with("hint", last.result.hint())
+                        .with("remaining", self.remaining())
+                        .with("min_num", self.min)
+                        .with("max_num", self.max)
+                        .with("history", history),
+                ),
                 None => self.render(
                     "in_progress_first",
                     &Ctx::new()
@@ -520,7 +559,7 @@ impl GameEngine for GuessNumberEngine {
                 "max": self.max,
                 "guess_count": self.guess_count,
                 "max_attempts": self.max_attempts,
-                "remaining": self.max_attempts - self.guess_count,
+                "remaining": self.remaining(),
                 "last_result": self.last_result.map(GuessResult::as_str),
                 "guesses": self.guesses.iter().map(|guess| serde_json::json!({
                     "number": guess.number,
