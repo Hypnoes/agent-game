@@ -241,6 +241,8 @@ async fn state_action(
     let args = ActionParams::new(params);
     let player_index = args.player_index()?;
     let player_token = args.player_token()?.map(ToOwned::to_owned);
+    // 原样带给引擎：`handle_action` 读 `player_index`，多人引擎靠它取视角。
+    let engine_args = args.clone();
 
     let budget = resolve_budget(
         raw_timeout.as_ref(),
@@ -270,9 +272,11 @@ async fn state_action(
     // 等待期间可能有对局因超时结束，立即结算，不必等后台轮询
     state.manager.check_timeouts(Instant::now()).await;
 
-    let engine = session.engine.lock().await;
-    let view = engine.player_view(player_index)?;
-    drop(engine);
+    // 走 `manager.act("state")` 而不是直接 `player_view`：`state` 的提示词是
+    // "当前快照"，与 `guess` 的即时反馈是两份文案，这份区别住在引擎里。
+    // 这里直接 `player_view` 会绕过它，于是 REST 的 `state` 和 `guess` 返回
+    // 一模一样的文本——MCP 侧却已经分开，同一动作在两条通道上语义分叉。
+    let view = state.manager.act(session, "state", engine_args).await?;
     Ok(Json(response_body(session, &view)))
 }
 
