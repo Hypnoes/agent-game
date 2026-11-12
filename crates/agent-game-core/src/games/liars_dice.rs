@@ -395,8 +395,29 @@ impl LiarsDiceEngine {
     ///
     /// 收掉之前散在 5 处的 `map_or("?", |p| p.name.as_str())`。索引由引擎自己
     /// 维护，正常路径下必然有效；`"?"` 只是末日兜底，不是预期状态。
-    fn player_name(&self, index: usize) -> &str {
-        self.players.get(index).map_or("?", |p| p.name.as_str())
+    ///
+    /// **重名时补 `#index`。** `join` 不禁止重名，而终局文案（「X 获胜」/
+    /// 「出局: Y」/「X 开了 Y 的盅」）全靠名字指认。两名玩家都叫同一个名字时，
+    /// 读者会看到「opponent 获胜」与「出局: opponent」并存，甚至「opponent 开了
+    /// opponent 的盅」——判定本身是对的，但文字上无法区分是谁。实测中两个
+    /// 互不知情的 Agent 都按「对手」语义取了同名，当场复现。
+    ///
+    /// 只在**真的重名**时才加后缀：不重名时保持原样，免得每处提示都变啰嗦。
+    fn player_name(&self, index: usize) -> String {
+        let Some(player) = self.players.get(index) else {
+            return "?".to_owned();
+        };
+        let duplicated = self
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .any(|(_, other)| other.name == player.name);
+        if duplicated {
+            format!("{}#{index}", player.name)
+        } else {
+            player.name.clone()
+        }
     }
 
     /// 全部玩家（只读）。
@@ -1007,7 +1028,7 @@ impl LiarsDiceEngine {
                     "actual": event.challenge_outcome().map(|outcome| outcome.actual),
                     "bidder": event.bidder(),
                     "bidder_name": event.bidder().map_or(Value::Null, |index| {
-                        Value::String(self.player_name(index).to_owned())
+                        Value::String(self.player_name(index).clone())
                     }),
                 })
             }).collect::<Vec<_>>(),
@@ -1080,7 +1101,7 @@ impl LiarsDiceEngine {
                     .iter()
                     .enumerate()
                     .filter(|(_, player)| !player.is_alive())
-                    .map(|(index, _)| self.player_name(index).to_owned())
+                    .map(|(index, _)| self.player_name(index).clone())
                     .collect::<Vec<_>>()
                     .join("、");
                 self.render(

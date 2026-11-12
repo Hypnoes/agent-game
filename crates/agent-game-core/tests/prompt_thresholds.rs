@@ -615,8 +615,106 @@ fn join_with_an_empty_token_is_treated_as_a_new_player() {
 }
 
 // ═══════════════════════════════════════════
-// 猜数字：state 与 guess 的文案必须分得开
+// 大话骰：重名玩家在文案里必须能区分
 // ═══════════════════════════════════════════
+
+/// `join` 不禁止重名，而终局文案全靠名字指认。
+///
+/// 实测复现：两个互不知情的 Agent 都按"对手"语义取了同一个名字，
+/// 于是终局同时出现「opponent 获胜」与「出局: opponent」，甚至
+/// 「opponent 开了 opponent 的盅」——判定是对的，文字无法区分。
+/// 修法是重名时补 `#index`。
+#[test]
+fn duplicate_names_get_an_index_suffix_in_the_final_prompt() {
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_count".to_owned(), Value::from(2));
+    raw.insert("dice_per_player".to_owned(), Value::from(3));
+    let mut engine = LiarsDiceEngine::new(&CreateParams::new(raw), &Config::default()).unwrap();
+
+    let mut tokens = Vec::new();
+    for _ in 0..2 {
+        let mut raw = serde_json::Map::new();
+        raw.insert("player_name".to_owned(), Value::from("opponent"));
+        let view = engine
+            .handle_action("join", ActionParams::new(raw))
+            .unwrap();
+        tokens.push(view.private["player_token"].as_str().unwrap().to_owned());
+    }
+
+    let current = engine.current_turn();
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(current));
+    raw.insert(
+        "player_token".to_owned(),
+        Value::from(tokens[current].clone()),
+    );
+    raw.insert("quantity".to_owned(), Value::from(3));
+    raw.insert("face".to_owned(), Value::from(3));
+    engine.handle_action("bid", ActionParams::new(raw)).unwrap();
+
+    let challenger = 1 - current;
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(challenger));
+    raw.insert(
+        "player_token".to_owned(),
+        Value::from(tokens[challenger].clone()),
+    );
+    let prompt = engine
+        .handle_action("challenge", ActionParams::new(raw))
+        .unwrap()
+        .prompt;
+
+    // 边界：两个玩家必须各自带上自己的 index，否则文字无法区分。
+    assert!(
+        prompt.contains("opponent#0") && prompt.contains("opponent#1"),
+        "重名玩家必须带上各自的 index: {prompt}"
+    );
+    // 「X 开了 X 的盅」这种读起来像自开自盅的句子不能再出现。
+    assert!(
+        !prompt.contains("opponent 开了 opponent 的盅"),
+        "开盅双方必须分得开: {prompt}"
+    );
+}
+
+/// 不重名时保持原样：每处提示都加 `#index` 属于过度啰嗦。
+#[test]
+fn distinct_names_stay_untouched() {
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_count".to_owned(), Value::from(2));
+    raw.insert("dice_per_player".to_owned(), Value::from(3));
+    let mut engine = LiarsDiceEngine::new(&CreateParams::new(raw), &Config::default()).unwrap();
+    let mut tokens = Vec::new();
+    for name in ["Alice", "Bob"] {
+        let mut raw = serde_json::Map::new();
+        raw.insert("player_name".to_owned(), Value::from(name));
+        let view = engine
+            .handle_action("join", ActionParams::new(raw))
+            .unwrap();
+        tokens.push(view.private["player_token"].as_str().unwrap().to_owned());
+    }
+    let current = engine.current_turn();
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(current));
+    raw.insert(
+        "player_token".to_owned(),
+        Value::from(tokens[current].clone()),
+    );
+    raw.insert("quantity".to_owned(), Value::from(3));
+    raw.insert("face".to_owned(), Value::from(3));
+    engine.handle_action("bid", ActionParams::new(raw)).unwrap();
+
+    let prompt = engine.player_view(Some(current)).unwrap().prompt;
+    // 名字不重名时不该出现 `#0` / `#1` 后缀。
+    assert!(
+        !prompt.contains("Alice#0") && !prompt.contains("Bob#1"),
+        "不重名时不该加 index 后缀: {prompt}"
+    );
+    // 但名字本身要在。
+    assert!(
+        prompt.contains("Alice") || prompt.contains("Bob"),
+        "提示里应当出现玩家名: {prompt}"
+    );
+}
 
 /// `state` 是"再看一眼局面"，`guess` 是"我刚猜了一手"。
 ///
