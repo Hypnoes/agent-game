@@ -65,7 +65,10 @@ async fn health_reports_version_and_games() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(body["games"], json!(["guess_number", "liars_dice"]));
+    assert_eq!(
+        body["games"],
+        json!(["guess_number", "liars_dice", "texas_holdem"])
+    );
 }
 
 #[tokio::test]
@@ -73,7 +76,7 @@ async fn tools_endpoint_carries_the_display_names() {
     let (status, body) = call(create_app(state()), "GET", "/api/v1/games/tools", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let games = body["games"].as_array().unwrap();
-    assert_eq!(games.len(), 2);
+    assert_eq!(games.len(), 3);
 
     // 展示名来自注册表，页面不再自己硬编码
     let names: Vec<&str> = games
@@ -82,6 +85,7 @@ async fn tools_endpoint_carries_the_display_names() {
         .collect();
     assert!(names.contains(&"猜数字"), "{names:?}");
     assert!(names.contains(&"大话骰"), "{names:?}");
+    assert!(names.contains(&"德州扑克"), "{names:?}");
 
     // 每个游戏的工具都以自己的机器键为前缀
     for game in games {
@@ -681,4 +685,75 @@ async fn a_positive_budget_actually_waits() {
         elapsed < std::time::Duration::from_secs(10),
         "等待必须被预算切断，实际 {elapsed:?}"
     );
+}
+
+// ═══════════════════════════════════════════
+// 德州扑克：REST 端到端
+// ═══════════════════════════════════════════
+
+#[tokio::test]
+async fn a_texas_holdem_table_can_be_played_over_rest() {
+    let app = create_app(state());
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/games/texas_holdem",
+        Some(r#"{"player_count": 2}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    let mut tokens = Vec::new();
+    for name in ["Alice", "Bob"] {
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/games/{sid}/actions"),
+            Some(&json!({"action": "join", "player_name": name}).to_string()),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tokens.push(
+            body["private"]["player_token"]
+                .as_str()
+                .expect("join 必须返回 token")
+                .to_owned(),
+        );
+    }
+
+    // 翻牌前：Alice（庄家兼小盲）跟注，Bob（大盲）过牌后进入翻牌。
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        &format!("/api/v1/games/{sid}/actions"),
+        Some(&json!({"action": "call", "player_index": 0, "player_token": tokens[0]}).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        &format!("/api/v1/games/{sid}/actions"),
+        Some(&json!({"action": "check", "player_index": 1, "player_token": tokens[1]}).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["public"]["phase"], "flop");
+    assert_eq!(body["public"]["board"].as_array().unwrap().len(), 3);
+
+    // REST 与 MCP 共用同一份身份校验：缺 token 的动作必须拒绝。
+    let (status, body) = call(
+        app,
+        "POST",
+        &format!("/api/v1/games/{sid}/actions"),
+        Some(&json!({"action": "check", "player_index": 1}).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }

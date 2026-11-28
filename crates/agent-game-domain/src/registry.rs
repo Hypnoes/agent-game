@@ -54,8 +54,9 @@ pub struct GameMeta {
     /// - 想支持动态 schema 需要另加一个查询接口（比如 `GameMeta` 存一个
     ///   `fn(&CreateParams) -> Vec<ToolSpec>`），是另一件事
     ///
-    /// 当前两个内置引擎都是纯静态的（`liars_dice` 那份 103 行 schema 零
-    /// `self.` 引用，`guess_number` 的 35 行同样），所以这不构成实际损失。
+    /// 当前三个内置引擎都是纯静态的（`liars_dice` 那份 103 行 schema 零
+    /// `self.` 引用，`guess_number` 的 35 行与 `texas_holdem` 的三份同样），
+    /// 所以这不构成实际损失。
     ///
     /// 忘调 [`GameMeta::with_tools`] 不会报错，只会**静默地没有工具**——
     /// `crates/agent-game-server/tests/invariants.rs` 里有一条遍历注册表的

@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! agent-game-server-core（本 crate）
-//!   games/    GameImpl：具体规则（大话骰、猜数字）
+//!   games/    GameImpl：具体规则（德州扑克、大话骰、猜数字）
 //!      ↓     可以用 domain
 //!   domain/   GameAbstraction 与 Lobby：引擎协议、匹配、对局生命周期
 //!      ↓     可以用 infra

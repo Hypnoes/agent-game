@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! agent-game-server-core
-//!   games/    GameImpl：具体规则（大话骰、猜数字）
+//!   games/    GameImpl：具体规则（德州扑克、大话骰、猜数字）
 //!      ↓
 //! agent-game-server-domain（本 crate）
 //!   game / lobby / session / snapshot / supervisor / registry / testing

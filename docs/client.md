@@ -63,6 +63,7 @@ toolCallTimeoutMs: 70000
 |---|---|
 | `guess_number` | `guess_number_start` / `guess_number_guess` / `guess_number_state` |
 | `liars_dice` | `liars_dice_join` / `liars_dice_state` / `liars_dice_bid` / `liars_dice_challenge` |
+| `texas_holdem` | `texas_holdem_join` / `texas_holdem_state` / `texas_holdem_action` |
 
 也可以直接问服务端要最新清单：
 
@@ -141,6 +142,22 @@ curl -s -X POST http://127.0.0.1:8800/api/v1/games/$SID/actions \
 
 > MCP 通道下**不用**这么麻烦：同一连接上服务端记住 `session_id`，
 > 工具返回值里直接带 `prompt`。需要精确控制时再用上面的 REST。
+
+### 德州扑克的动作
+
+`texas_holdem_action` 是唯一的动作入口，`action` 取 `fold` / `check` / `call` /
+`raise` / `all_in`。
+
+- `raise` 另需 `amount`，表示本轮投入总额（raise-to），不是增量。私有视图的
+  `min_raise_to` 与 `max_raise_to` 是目标额候选；筹码不够一次最小加注时两者会
+  出现 `max_raise_to < min_raise_to`，此时没有普通加注，只能 `all_in` 或跟注。
+- `legal_actions` 列出当前实际可用的动作；它才是可用动作的权威清单。短全下不重开
+  加注权时，已经行动过的玩家只能跟注或弃牌。
+- 一手结束后立刻发下一手；筹码归零的玩家出局，只剩一名有筹码的玩家或完成
+  `hands_limit` 手时对局结束。
+- 建桌参数 `player_count`（2-8）、`starting_stack`、`small_blind`、`big_blind`、
+  `hands_limit` 必须由同桌玩家传一致的值。
+
 ### 请求形状
 
 ```bash
@@ -216,8 +233,10 @@ curl http://127.0.0.1:8800/api/v1/games/<session_id>/players/0 \
 
 ### 5. 工具参数名与动作参数名不一样
 
-MCP 工具的参数是动作参数的**平铺**，没有 `action` 字段（工具名已经说明动作）。
-REST 的 `/actions` 则要显式带 `"action": "..."`。
+MCP 工具的参数一般是动作参数的平铺，没有 `action` 字段（工具名已经说明动作）。
+例外是 `texas_holdem_action`：工具名只说明"执行一个动作"，动词放在参数 `action`
+里（`fold` / `check` / `call` / `raise` / `all_in`）。
+REST 的 `/actions` 则始终要显式带 `"action": "..."`。
 
 ---
 

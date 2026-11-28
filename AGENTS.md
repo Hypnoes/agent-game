@@ -262,7 +262,7 @@ Rust 里没有 `skip` 这个概念（`#[ignore]` 只用于"慢"，不用于"能�
 |---|---|---|
 | `agent-game-server-infra` | 预算、配置、错误、信号、等待、提示词、身份、参数解析 | `domain`、`core` |
 | `agent-game-server-domain` | 引擎协议（`GameAbstraction`）、大厅匹配（`Lobby`）、会话生命周期、注册表、测试替身 | `core` |
-| `agent-game-server-core` | 具体规则（`GameImpl`：大话骰、猜数字） | — |
+| `agent-game-server-core` | 具体规则（`GameImpl`：德州扑克、大话骰、猜数字） | — |
 | `agent-game-server-mcp` / `-server` | 传输层 | 只依赖上面 |
 
 每条反向依赖都会让 cargo 在循环依赖检查处失败：

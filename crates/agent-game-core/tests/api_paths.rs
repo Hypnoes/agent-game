@@ -34,7 +34,12 @@ use agent_game_server_core::engine::{
     GameEngine, PlayerMode, PlayerView, TimeoutEvent, ToolSpec,
 };
 use agent_game_server_core::error::{EngineError, SessionNotFound};
-use agent_game_server_core::games::{GuessNumberEngine, LiarsDiceEngine};
+use agent_game_server_core::games::texas_holdem::{
+    Card, Deck, HandCategory, HandRank, Suit, TableConfig,
+    TexasHoldemEngine as TexasHoldemEnginePath, evaluate_best, evaluate_five,
+    tools as texas_holdem_tools,
+};
+use agent_game_server_core::games::{GuessNumberEngine, LiarsDiceEngine, TexasHoldemEngine};
 use agent_game_server_core::identity::check_player_identity;
 use agent_game_server_core::manager::{
     GameManager, Session, SessionId, SessionSnapshot, TimeoutRecord,
@@ -91,6 +96,17 @@ fn every_public_module_path_still_resolves() {
     }
     let _: Option<GuessNumberEngine> = None;
     let _: Option<LiarsDiceEngine> = None;
+    let _: Option<TexasHoldemEngine> = None;
+    let _: Option<TexasHoldemEnginePath> = None;
+    let _: Option<TableConfig> = None;
+    let _: Option<HandRank> = None;
+    let _: Option<HandCategory> = None;
+    let _: Option<Card> = None;
+    let _: Option<Deck> = None;
+    let _: Option<Suit> = None;
+    let _ = evaluate_best;
+    let _ = evaluate_five;
+    let _ = texas_holdem_tools;
 
     // trait 必须仍可作为边界使用
     fn _assert_trait_object_safe(_engine: &dyn GameEngine) {}
@@ -121,6 +137,10 @@ fn nested_public_symbols_still_resolve() {
         Guess, GuessResult, default_finished_states,
     };
     use agent_game_server_core::games::liars_dice::{Bid, HistoryEvent, Player};
+    use agent_game_server_core::games::texas_holdem::cards::rank_text;
+    use agent_game_server_core::games::texas_holdem::pot::{
+        Contribution, Pot, PotSplit, distribute, layers, split,
+    };
     use agent_game_server_core::identity::PlayerIdentity;
     use agent_game_server_core::signal::Subscription;
 
@@ -131,6 +151,18 @@ fn nested_public_symbols_still_resolve() {
     let _: Option<HistoryEvent> = None;
     let _: Option<Player> = None;
     let _: Option<Subscription> = None;
+    let _: Option<Contribution> = None;
+    let _: Option<Pot> = None;
+    let _: Option<PotSplit> = None;
+    let _: fn(&[Contribution]) -> PotSplit = split;
+    let _: fn(&[Contribution]) -> Vec<Pot> = layers;
+    let _: fn(
+        &[Pot],
+        &[Option<HandRank>],
+        usize,
+        usize,
+    ) -> Result<Vec<i64>, agent_game_server_core::EngineError> = distribute;
+    let _: fn(u8) -> &'static str = rank_text;
     let _: fn() -> &'static [&'static str] = default_finished_states;
 
     // trait 必须仍可作为约束使用
