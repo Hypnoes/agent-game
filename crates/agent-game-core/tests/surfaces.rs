@@ -9,6 +9,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use agent_game_server_core::games::texas_holdem::TexasHoldemEngine;
 use agent_game_server_core::games::{GuessNumberEngine, LiarsDiceEngine};
 use agent_game_server_core::{
     ActionParams, Config, CreateParams, EngineError, GameEngine, PlayerMode,
@@ -94,7 +95,12 @@ fn the_guess_number_public_view_carries_the_game_progress() {
     // 而"秘密不在里面"这条断言仍然成立——所以必须正面断言业务字段。
     let mut engine = guess_engine();
     let low = engine.min();
-    let _ = guess(&mut engine, low);
+    let target = engine.target();
+    // 猜一个**必然不命中**的值：target 恰好等于下限时改猜 low + 1。
+    // 直接猜 low 有 1% 概率命中，那会让 status 变成 won、本用例的
+    // in_progress 断言偶发失败。
+    let number = if target == low { low + 1 } else { low };
+    let _ = guess(&mut engine, number);
 
     let public = engine.public_view();
     assert_eq!(public["status"], "in_progress");
@@ -107,19 +113,13 @@ fn the_guess_number_public_view_carries_the_game_progress() {
     let guesses = public["guesses"].as_array().expect("guesses 应当是数组");
     assert_eq!(guesses.len(), 1, "猜了一次就应当有一条记录");
     let entry = &guesses[0];
-    assert_eq!(entry["number"], low, "记录里的数字应当就是刚猜的那个");
-    // 猜的是最小值，按**实际 target** 推出唯一预期结果——
+    assert_eq!(entry["number"], number, "记录里的数字应当就是刚猜的那个");
+    // 猜的数与 target 的关系是确定的，结果只能是唯一一个值——
     // 不是"两值之一"那种弱断言（review 指出）。
-    let expected = if engine.target() == low {
-        "correct"
-    } else {
-        "too_low"
-    };
+    let expected = if target == low { "too_high" } else { "too_low" };
     assert_eq!(
-        entry["result"],
-        expected,
-        "猜 {low} 而 target 是 {}，结果必须恰好是 {expected}",
-        engine.target()
+        entry["result"], expected,
+        "猜 {number} 而 target 是 {target}，结果必须恰好是 {expected}"
     );
     // 毫秒时间戳是非负整数，不是"任意 number"（负数/小数都不合法）
     assert!(
@@ -613,6 +613,14 @@ fn each_engine_exposes_its_own_prompt_set() {
             "waiting",
             "your_turn"
         ]
+    );
+
+    let texas = TexasHoldemEngine::new(&CreateParams::default(), &Config::default()).unwrap();
+    let mut names = texas.prompts().names();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["finished", "not_your_turn", "waiting", "your_turn"]
     );
 }
 

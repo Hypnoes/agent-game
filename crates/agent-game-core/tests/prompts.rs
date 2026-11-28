@@ -167,9 +167,9 @@ fn an_empty_context_reports_itself_as_empty() {
 // ═══════════════════════════════════════════
 
 #[test]
-fn every_builtin_template_renders_with_the_real_budget() {
-    // 两个引擎的资产合起来覆盖了所有内置模板。这条守的是"模板与引擎的
-    // 字段名对不上"——那种错不会崩，只会输出 `{missing:...}`。
+fn the_budget_placeholder_renders_with_the_real_value() {
+    // 这条守两件事：`{budget:g}` 渲染成去尾零的预算数字（与
+    // `block_budget_display` 一致），以及渲染不会留下缺字段/坏模板标记。
     let config = Config::default();
     let ctx = Ctx::new()
         .with("budget", config.block_budget_secs())
