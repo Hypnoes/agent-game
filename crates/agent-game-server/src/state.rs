@@ -42,7 +42,8 @@ pub fn build_registry() -> Registry {
                 .map(|engine| Box::new(engine) as agent_game_server_core::BoxedEngine)
         })
         .with_display_name("德州扑克")
-        .with_tools(agent_game_server_core::games::texas_holdem::tools()),
+        .with_tools(agent_game_server_core::games::texas_holdem::tools())
+        .with_validator(agent_game_server_core::games::texas_holdem::validate_create_params),
     );
     registry
 }

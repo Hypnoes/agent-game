@@ -227,18 +227,12 @@ impl AgentGameServer {
         }
 
         if session_id.is_none() {
-            session_id = cached.get(game_type).filter(|_| !starting).cloned();
-            if let (Some(cached_id), true) = (session_id.clone(), action == "join") {
-                // join 前先看缓存的会话是否还在、是否已结束
-                let stale = match self.manager.get(&cached_id) {
-                    None => true,
-                    Some(session) => session.engine.lock().await.is_finished(),
-                };
-                if stale {
-                    self.cache.forget(session_key, game_type);
-                    session_id = None;
-                }
-            }
+            // `join` 必须经过大厅匹配：第一人的建桌参数要参与匹配，参数冲突时
+            // 另开一桌。连接缓存在这里会把“换一张桌”的请求错误地拉回旧桌。
+            session_id = cached
+                .get(game_type)
+                .filter(|_| !starting && action != "join")
+                .cloned();
         }
 
         let engine_session = session_id.as_deref().and_then(|id| self.manager.get(id));

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use rand::RngExt as _;
+
 use agent_game_server_domain::game::{GameEngine, PlayerMode, PlayerView, TimeoutEvent, ToolSpec};
 use agent_game_server_infra::config::Config;
 use agent_game_server_infra::error::EngineError;
@@ -36,49 +38,106 @@ const LOBBY_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_PLAYER_COUNT: usize = 2;
 const MIN_PLAYERS: usize = 2;
 const MAX_PLAYERS: usize = 8;
-const DEFAULT_STARTING_STACK: i64 = 1000;
-const DEFAULT_SMALL_BLIND: i64 = 10;
-const DEFAULT_BIG_BLIND: i64 = 20;
-const DEFAULT_HANDS_LIMIT: u32 = 50;
 
-/// 初始筹码的上界。
-///
-/// 建桌参数来自客户端，`min_raise_to`（当前注加最小加注增量）、`max_raise_to`
-/// （本轮投入加剩余筹码）与池额求和都是 `i64` 加法。八人桌每人的最大投入之和是
-/// `8 × starting_stack`，取一万亿时仍远低于 `i64::MAX`，因此这个上界同时保证
-/// 三处加法不会溢出。请求路径不能 panic，超界必须在构造时拒绝。
-const MAX_CHIPS: i64 = 1_000_000_000_000;
+/// 固定小盲。
+pub const SMALL_BLIND: i64 = 1;
+/// 固定大盲；同时是翻牌后的最小下注额。
+pub const BIG_BLIND: i64 = 2;
+/// 桌面筹码面额。
+pub const CHIP_DENOMINATIONS: [i64; 3] = [1, 5, 25];
+
+const MIN_STARTING_STACK_BB: u32 = 20;
+const MAX_STARTING_STACK_BB: u32 = 100;
+const DEFAULT_STARTING_STACK_BB: u32 = 100;
+
+/// 一手牌固定打多少手后按筹码判胜。不作为客户端建桌参数。
+const DEFAULT_HANDS_LIMIT: u32 = 50;
 
 fn shared_prompts() -> &'static PromptStore {
     static PROMPTS: OnceLock<PromptStore> = OnceLock::new();
     PROMPTS.get_or_init(|| PromptStore::new(PROMPT_TOML))
 }
 
+/// 解析可选的会话种子。
+fn seed_value(params: &CreateParams) -> Result<Option<u64>, String> {
+    match params.get("seed") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("seed 必须是 0 到 {} 的整数，收到: {number}", u64::MAX)),
+        Some(other) => Err(format!(
+            "seed 必须是 0 到 {} 的整数，收到: {other}",
+            u64::MAX
+        )),
+    }
+}
+
+/// 校验建桌参数。大厅在匹配之前调用它，避免非法参数被“并进等待桌”绕过。
+///
+/// # Errors
+/// 建桌参数类型/范围非法，或使用了已删除的旧参数。
+pub fn validate_create_params(params: &CreateParams) -> Result<(), String> {
+    TableConfig::from_create_params(params)?;
+    seed_value(params)?;
+    Ok(())
+}
+
+/// 会话种子：显式传入则用于复现，否则由服务端随机生成。
+fn seed_from_params(params: &CreateParams) -> Result<u64, String> {
+    Ok(seed_value(params)?.unwrap_or_else(|| rand::rng().random()))
+}
+
+/// 把会话种子与手号混合成这一手的洗牌种子。
+///
+/// 使用 splitmix64 的混合步骤：相邻手号不会得到相近的种子，同一会话的每一手
+/// 都得到独立牌序。
+fn hand_seed(base: u64, hand_no: u32) -> u64 {
+    let mut value = base.wrapping_add(u64::from(hand_no).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
+}
+
 /// 建桌参数。同桌玩家传入冲突的值（同键不同值）时大厅会把请求分到不同的桌子；
 /// 省略的键不参与匹配，玩家会并进已有的等待桌。
+///
+/// 盲注固定为 1/2，筹码面额为 1/5/25。客户端只能选择座位数与按大盲计的初始
+/// 筹码；`seed` 是可选诊断参数，只用于复现/诊断，不参与大厅匹配。其余规则由
+/// 服务端固定，避免同一桌出现两套盲注。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableConfig {
     /// 座位数，2-8。
     pub player_count: usize,
-    /// 每名玩家的初始筹码。
+    /// 每名玩家的初始筹码，按大盲倍数计（20-100）。
+    pub starting_stack_bb: u32,
+    /// 由 `starting_stack_bb` 展开的实际筹码。
     pub starting_stack: i64,
-    /// 小盲。
-    pub small_blind: i64,
-    /// 大盲，同时是翻牌后的最小下注额。
-    pub big_blind: i64,
     /// 手数上限：完成这么多手之后按筹码判胜。
     pub hands_limit: u32,
+    /// 小盲。生产路径固定为 [`SMALL_BLIND`]；规则测试可覆盖。
+    small_blind: i64,
+    /// 大盲。生产路径固定为 [`BIG_BLIND`]；规则测试可覆盖。
+    big_blind: i64,
 }
 
 impl TableConfig {
     /// 从创建参数解析建桌配置。
     ///
     /// # Errors
-    /// 类型不对、越界（初始筹码不超过一万亿）、或参数之间矛盾（例如初始筹码
-    /// 低于大盲）时返回错误文本。
+    /// 类型不对、越界，或使用了已删除的旧参数（`small_blind` / `big_blind` /
+    /// `starting_stack` / `hands_limit`）时返回错误文本。
     pub fn from_create_params(params: &CreateParams) -> Result<Self, String> {
-        // 先在 i64 上校验再转换：越界时报错文案要显示调用方实际传入的值，
-        // 而不是转换失败的哨兵值。
+        for removed in ["small_blind", "big_blind", "starting_stack", "hands_limit"] {
+            if params.raw.contains_key(removed) {
+                return Err(format!(
+                    "{removed} 不再是建桌参数：盲注固定为 {SMALL_BLIND}/{BIG_BLIND}，\
+                     初始筹码请用 starting_stack_bb（{MIN_STARTING_STACK_BB}-{MAX_STARTING_STACK_BB}），\
+                     手数上限固定为 {DEFAULT_HANDS_LIMIT}"
+                ));
+            }
+        }
+
         let player_count_raw = params
             .get_i64("player_count")?
             .unwrap_or(DEFAULT_PLAYER_COUNT as i64);
@@ -88,54 +147,56 @@ impl TableConfig {
             ));
         }
         let player_count = usize::try_from(player_count_raw).unwrap_or(MIN_PLAYERS);
-        let starting_stack = params
-            .get_i64("starting_stack")?
-            .unwrap_or(DEFAULT_STARTING_STACK);
-        let small_blind = params
-            .get_i64("small_blind")?
-            .unwrap_or(DEFAULT_SMALL_BLIND);
-        let big_blind = params.get_i64("big_blind")?.unwrap_or(DEFAULT_BIG_BLIND);
-        let hands_limit_raw = params
-            .get_i64("hands_limit")?
-            .unwrap_or(i64::from(DEFAULT_HANDS_LIMIT));
-        if hands_limit_raw < 1 {
+
+        let starting_stack_bb_raw = params
+            .get_i64("starting_stack_bb")?
+            .unwrap_or(i64::from(DEFAULT_STARTING_STACK_BB));
+        if !(i64::from(MIN_STARTING_STACK_BB)..=i64::from(MAX_STARTING_STACK_BB))
+            .contains(&starting_stack_bb_raw)
+        {
             return Err(format!(
-                "hands_limit 必须是 ≥ 1 的整数，收到: {hands_limit_raw}"
+                "starting_stack_bb 必须是 {MIN_STARTING_STACK_BB} 到 {MAX_STARTING_STACK_BB} 的整数，\
+                 收到: {starting_stack_bb_raw}"
             ));
         }
-        let Some(hands_limit) = u32::try_from(hands_limit_raw).ok() else {
-            return Err(format!(
-                "hands_limit 不能超过 {}，收到: {hands_limit_raw}",
-                u32::MAX
-            ));
-        };
-        if small_blind < 1 {
-            return Err(format!(
-                "small_blind 必须是 ≥ 1 的整数，收到: {small_blind}"
-            ));
-        }
-        if big_blind <= small_blind {
-            return Err(format!(
-                "big_blind 必须大于 small_blind（{small_blind}），收到: {big_blind}"
-            ));
-        }
-        if starting_stack < big_blind {
-            return Err(format!(
-                "starting_stack 必须 ≥ big_blind（{big_blind}），收到: {starting_stack}"
-            ));
-        }
-        if starting_stack > MAX_CHIPS {
-            return Err(format!(
-                "starting_stack 不能超过 {MAX_CHIPS}，收到: {starting_stack}"
-            ));
-        }
+        let starting_stack_bb =
+            u32::try_from(starting_stack_bb_raw).unwrap_or(DEFAULT_STARTING_STACK_BB);
+        let starting_stack = BIG_BLIND * i64::from(starting_stack_bb);
+
         Ok(Self {
             player_count,
+            starting_stack_bb,
             starting_stack,
-            small_blind,
-            big_blind,
-            hands_limit,
+            hands_limit: DEFAULT_HANDS_LIMIT,
+            small_blind: SMALL_BLIND,
+            big_blind: BIG_BLIND,
         })
+    }
+
+    /// 小盲。
+    #[must_use]
+    pub fn small_blind(self) -> i64 {
+        self.small_blind
+    }
+
+    /// 大盲。
+    #[must_use]
+    pub fn big_blind(self) -> i64 {
+        self.big_blind
+    }
+
+    /// 引擎实际采用的建桌参数。
+    ///
+    /// 只包含参与匹配的键，不包含 `seed` 这类每桌独有、不应影响匹配的字段。
+    #[must_use]
+    pub fn to_create_params(self) -> CreateParams {
+        let mut raw = serde_json::Map::new();
+        raw.insert("player_count".to_owned(), Value::from(self.player_count));
+        raw.insert(
+            "starting_stack_bb".to_owned(),
+            Value::from(self.starting_stack_bb),
+        );
+        CreateParams::new(raw)
     }
 }
 
@@ -235,6 +296,18 @@ enum LogEntry {
 }
 
 impl LogEntry {
+    /// 这条记录属于哪个座位；公共牌记录没有座位。
+    fn seat(&self) -> Option<usize> {
+        match self {
+            Self::Blind { seat, .. }
+            | Self::Fold { seat, .. }
+            | Self::Check { seat, .. }
+            | Self::Call { seat, .. }
+            | Self::Raise { seat, .. } => Some(*seat),
+            Self::Street { .. } => None,
+        }
+    }
+
     fn label(&self) -> String {
         match self {
             Self::Blind { amount, size, .. } => format!("{size} {amount}"),
@@ -519,6 +592,7 @@ struct ScriptedHand {
 #[derive(Debug)]
 pub struct TexasHoldemEngine {
     config: TableConfig,
+    seed: u64,
     phase: Phase,
     seats: Vec<Seat>,
     dealer: usize,
@@ -550,8 +624,10 @@ impl TexasHoldemEngine {
     /// 建桌参数不合法时返回错误文本。
     pub fn new(params: &CreateParams, config: &Config) -> Result<Self, String> {
         let table = TableConfig::from_create_params(params)?;
+        let seed = seed_from_params(params)?;
         Ok(Self {
             config: table,
+            seed,
             phase: Phase::Waiting,
             seats: Vec::new(),
             dealer: 0,
@@ -560,7 +636,7 @@ impl TexasHoldemEngine {
             current_turn: None,
             current_bet: 0,
             min_raise: table.big_blind,
-            deck: Deck::shuffled(),
+            deck: Deck::shuffled_with_seed(seed),
             board: Vec::new(),
             hand_no: 0,
             hands_played: 0,
@@ -581,6 +657,28 @@ impl TexasHoldemEngine {
     #[must_use]
     pub fn table(&self) -> TableConfig {
         self.config
+    }
+
+    /// 会话种子。管理端与复现工具用它重放同一副牌。
+    #[must_use]
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// 这一手实际使用的洗牌种子。
+    fn current_hand_seed(&self) -> u64 {
+        hand_seed(self.seed, self.hand_no)
+    }
+
+    /// 覆盖手数上限。仅供测试构造“打满即结束”的短局。
+    ///
+    /// 生产构建不编译这个方法：它只服务于规则测试与 `testing` feature 下的集成测试。
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn set_hands_limit(&mut self, limit: u32) {
+        if limit > 0 {
+            self.config.hands_limit = limit;
+        }
     }
 
     /// 全部座位（含已出局玩家）。
@@ -828,7 +926,7 @@ impl TexasHoldemEngine {
     /// 发底牌。优先使用脚本牌序；没有脚本时洗一副新牌。
     fn deal_hole_cards(&mut self) -> Result<(), EngineError> {
         let Some(script) = self.scripted_hand.take() else {
-            self.deck = Deck::shuffled();
+            self.deck = Deck::shuffled_with_seed(self.current_hand_seed());
             let (small_blind, _) = self.blind_seats();
             let order = self.in_hand_order_from(small_blind);
             for _round in 0..2 {
@@ -955,7 +1053,6 @@ impl TexasHoldemEngine {
         self.post_blind(small_blind, self.config.small_blind, "小盲");
         self.post_blind(big_blind, self.config.big_blind, "大盲");
         // 短码大盲不降低带入额：大盲全下不足额时，其他玩家仍按完整大盲跟注。
-        // （`starting_stack` 的下界已保证开局时人人跟得起大盲，这里防的是后续手牌。）
         self.current_bet = self.config.big_blind;
         self.open_preflop_betting(big_blind);
         self.last_action_at = Instant::now();
@@ -1560,6 +1657,98 @@ impl TexasHoldemEngine {
         pot::layers(&contributions)
     }
 
+    /// 某个座位在本手最后一次动作的可读文本。
+    fn last_action_label(&self, index: usize) -> Option<String> {
+        self.action_log
+            .iter()
+            .rev()
+            .find(|entry| entry.seat() == Some(index))
+            .map(LogEntry::label)
+    }
+
+    /// 每个座位一行：筹码、本轮/本手投入、状态、最后动作。
+    fn players_text(&self) -> String {
+        self.seats
+            .iter()
+            .enumerate()
+            .map(|(index, seat)| {
+                let status = if seat.out {
+                    "出局"
+                } else if seat.folded {
+                    "已弃牌"
+                } else if seat.all_in {
+                    "全下"
+                } else if !seat.dealt_in {
+                    "未参与"
+                } else {
+                    "在场"
+                };
+                let last = self
+                    .last_action_label(index)
+                    .unwrap_or_else(|| "—".to_owned());
+                format!(
+                    "{index}: {} · 筹码 {} · 本轮 {} · 本手 {} · {status} · 最后动作 {last}",
+                    seat.name, seat.stack, seat.street_bet, seat.total_bet
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 主池/边池的可读文本。
+    fn pots_text(&self) -> String {
+        let pots = self.current_pots();
+        if pots.is_empty() {
+            return "无进行中的池".to_owned();
+        }
+        pots.iter()
+            .enumerate()
+            .map(|(index, pot)| {
+                let name = if index == 0 {
+                    "主池".to_owned()
+                } else {
+                    format!("边池 {index}")
+                };
+                let eligible = pot
+                    .eligible
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{name} {}（争夺: {eligible}）", pot.amount)
+            })
+            .collect::<Vec<_>>()
+            .join("；")
+    }
+
+    /// 最近几条动作，供提示词直接展示。
+    fn recent_actions_text(&self, limit: usize) -> String {
+        let start = self.action_log.len().saturating_sub(limit);
+        let recent = &self.action_log[start..];
+        if recent.is_empty() {
+            return "本手尚未行动".to_owned();
+        }
+        recent
+            .iter()
+            .map(LogEntry::label)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn table_line(&self) -> String {
+        format!(
+            "盲注 {}/{} · 筹码面额 {}/{}/{} · 起始 {}BB（{} 筹码）· 手数上限 {}",
+            self.config.small_blind,
+            self.config.big_blind,
+            CHIP_DENOMINATIONS[0],
+            CHIP_DENOMINATIONS[1],
+            CHIP_DENOMINATIONS[2],
+            self.config.starting_stack_bb,
+            self.config.starting_stack,
+            self.config.hands_limit
+        )
+    }
+
     fn players_json(&self) -> Vec<Value> {
         self.seats
             .iter()
@@ -1574,6 +1763,7 @@ impl TexasHoldemEngine {
                     "folded": seat.folded,
                     "all_in": seat.all_in,
                     "out": seat.out,
+                    "last_action": self.last_action_label(index),
                 })
             })
             .collect()
@@ -1598,8 +1788,10 @@ impl TexasHoldemEngine {
             "table": {
                 "seats": self.config.player_count,
                 "starting_stack": self.config.starting_stack,
+                "starting_stack_bb": self.config.starting_stack_bb,
                 "small_blind": self.config.small_blind,
                 "big_blind": self.config.big_blind,
+                "chip_denominations": CHIP_DENOMINATIONS,
                 "hands_limit": self.config.hands_limit,
             },
             "board": self.board.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -1642,12 +1834,6 @@ impl TexasHoldemEngine {
         self.current_turn
             .and_then(|index| self.seats.get(index))
             .map_or("（无人）", |seat| seat.name.as_str())
-    }
-
-    fn action_line(&self) -> String {
-        self.action_log
-            .last()
-            .map_or_else(|| "本手尚未行动".to_owned(), LogEntry::label)
     }
 
     fn stacks_text(&self) -> String {
@@ -1712,7 +1898,9 @@ impl TexasHoldemEngine {
                     .with("joined", self.seats.len())
                     .with("needed", self.config.player_count)
                     .with("waited", elapsed as i64)
-                    .with("wait_budget", wait_budget),
+                    .with("wait_budget", wait_budget)
+                    .with("table_line", self.table_line())
+                    .with("players", self.players_text()),
             ),
             Phase::Finished => {
                 let winner = self
@@ -1726,6 +1914,7 @@ impl TexasHoldemEngine {
                     &Ctx::new()
                         .with("winner", winner)
                         .with("stacks", self.stacks_text())
+                        .with("players", self.players_text())
                         .with("hands_played", i64::from(self.hands_played)),
                 )
             }
@@ -1733,32 +1922,48 @@ impl TexasHoldemEngine {
                 let Some(index) = player_index.filter(|index| *index < self.seats.len()) else {
                     return String::new();
                 };
-                if self.current_turn == Some(index) && self.seats[index].can_act() {
+                let seat = &self.seats[index];
+                let to_call = if seat.can_act() {
+                    self.to_call(index)
+                } else {
+                    0
+                };
+                let common = Ctx::new()
+                    .with("player_index", index)
+                    .with("hand_no", i64::from(self.hand_no))
+                    .with("position", self.position_label(index))
+                    .with("board", cards_text(&self.board))
+                    .with("pot", self.pot())
+                    .with("table_line", self.table_line())
+                    .with("players", self.players_text())
+                    .with("pots", self.pots_text())
+                    .with("current_bet", self.current_bet)
+                    .with("min_raise_to", self.min_raise_to())
+                    .with("to_call", to_call)
+                    .with("stack", seat.stack)
+                    .with("your_street_bet", seat.street_bet)
+                    .with("your_total_bet", seat.total_bet)
+                    .with(
+                        "your_last_action",
+                        self.last_action_label(index)
+                            .unwrap_or_else(|| "—".to_owned()),
+                    )
+                    .with("recent_actions", self.recent_actions_text(5));
+                if self.current_turn == Some(index) && seat.can_act() {
                     self.render(
                         "your_turn",
-                        &Ctx::new()
-                            .with("player_index", index)
-                            .with("hand_no", i64::from(self.hand_no))
-                            .with("position", self.position_label(index))
-                            .with("hole", cards_text(&self.seats[index].hole))
-                            .with("board", cards_text(&self.board))
-                            .with("pot", self.pot())
-                            .with("to_call", self.to_call(index))
+                        &common
+                            .with("hole", cards_text(&seat.hole))
                             .with("raise_range", self.raise_range_text(index))
-                            .with("stack", self.seats[index].stack)
                             .with("remaining", remaining as i64)
-                            .with("action_line", self.action_line())
                             .with("legal", self.legal_actions_text(index)),
                     )
                 } else {
                     self.render(
                         "not_your_turn",
-                        &Ctx::new()
+                        &common
                             .with("current_player", self.current_player_name())
-                            .with("board", cards_text(&self.board))
-                            .with("pot", self.pot())
-                            .with("hole", cards_text(&self.seats[index].hole))
-                            .with("action_line", self.action_line())
+                            .with("hole", cards_text(&seat.hole))
                             .with("elapsed", elapsed as i64)
                             .with("wait_budget", wait_budget),
                     )
@@ -1775,6 +1980,9 @@ impl TexasHoldemEngine {
             "your_index": index,
             "your_hole_cards": seat.hole.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "your_stack": seat.stack,
+            "your_street_bet": seat.street_bet,
+            "your_total_bet": seat.total_bet,
+            "your_last_action": self.last_action_label(index),
             "to_call": if participates { self.to_call(index) } else { 0 },
             "min_raise_to": if participates { self.min_raise_to() } else { 0 },
             "max_raise_to": if participates { self.max_raise_to(index) } else { 0 },
@@ -1799,7 +2007,7 @@ impl GameEngine for TexasHoldemEngine {
     }
 
     fn sensitive_keys(&self) -> &'static [&'static str] {
-        &["hole_cards", "deck"]
+        &["hole_cards", "deck", "seed"]
     }
 
     fn phase(&self) -> &'static str {
@@ -1835,6 +2043,7 @@ impl GameEngine for TexasHoldemEngine {
                         .collect(),
                 ),
             );
+            map.insert("seed".to_owned(), Value::from(self.seed));
         }
         view
     }
@@ -1955,6 +2164,10 @@ impl GameEngine for TexasHoldemEngine {
         Some(self.seats.iter().map(|seat| seat.token.clone()).collect())
     }
 
+    fn normalized_setup(&self) -> Option<CreateParams> {
+        Some(self.config.to_create_params())
+    }
+
     fn prompts(&self) -> &PromptStore {
         self.prompts
     }
@@ -1971,9 +2184,10 @@ pub fn tools() -> Vec<ToolSpec> {
     vec![
         ToolSpec::new(
             "texas_holdem_join",
-            "加入德州扑克（无限注，2-8 人）匹配队列。只需提供名字，服务器凑齐 player_count \
-             人后自动开局。如果之前断线，传入 player_token 可重连回原有对局。返回座位号、\
-             身份 token 与当前状态。",
+            "加入德州扑克（无限注，2-8 人）匹配队列。第一人用 player_count 与 \
+             starting_stack_bb 定桌并开启匹配；后来者参数相同（或不传参数）时加入同一桌，\
+             参数不同则另开一桌。盲注固定 1/2，筹码面额 1/5/25。如果之前断线，传入 \
+             player_token 可重连回原有对局。返回座位号、身份 token 与当前状态。",
             json!({
                 "type": "object",
                 "properties": {
@@ -1982,37 +2196,24 @@ pub fn tools() -> Vec<ToolSpec> {
                         "type": "string",
                         "description": "断线重连时传入之前的 token",
                     },
-                    // 建桌参数：同桌玩家必须传一致的值，否则会各开一桌。
                     "player_count": {
                         "type": "integer",
-                        "description": "这一桌几个人（默认 2，2-8）。同桌玩家必须传同一个值。",
+                        "description": "这一桌几个人（默认 2，2-8）。第一人定桌，后来者参数不同会另开一桌。",
                         "minimum": 2,
                         "maximum": 8,
                         "default": 2,
                     },
-                    "starting_stack": {
+                    "starting_stack_bb": {
                         "type": "integer",
-                        "description": "每人初始筹码（默认 1000，至少等于大盲）。",
-                        "minimum": 1,
-                        "default": 1000,
+                        "description": "每人初始筹码，按大盲倍数计（默认 100，20-100）。实际筹码 = 该值 × 2。",
+                        "minimum": 20,
+                        "maximum": 100,
+                        "default": 100,
                     },
-                    "small_blind": {
+                    "seed": {
                         "type": "integer",
-                        "description": "小盲（默认 10，至少 1）。",
-                        "minimum": 1,
-                        "default": 10,
-                    },
-                    "big_blind": {
-                        "type": "integer",
-                        "description": "大盲（默认 20，必须大于小盲）。",
-                        "minimum": 2,
-                        "default": 20,
-                    },
-                    "hands_limit": {
-                        "type": "integer",
-                        "description": "手数上限（默认 50）。打满后按筹码判胜。",
-                        "minimum": 1,
-                        "default": 50,
+                        "description": "可选：仅用于复现/诊断的会话种子，不参与桌面匹配。",
+                        "minimum": 0,
                     },
                 },
                 "required": ["player_name"],
@@ -2093,8 +2294,18 @@ mod tests {
     }
 
     fn engine_with(player_count: usize) -> TexasHoldemEngine {
+        // 规则测试沿用旧的 1000 筹码 / 10-20 盲注尺度，避免每个用例都改金额；
+        // 生产默认值（1/2 盲注、100BB）由单独的默认桌用例覆盖。
+        table_engine(player_count, 1000, 10, 20, 50)
+    }
+
+    fn seed_engine(seed: u64) -> TexasHoldemEngine {
         TexasHoldemEngine::new(
-            &create_params(&[("player_count", Value::from(player_count))]),
+            &create_params(&[
+                ("player_count", Value::from(2)),
+                ("starting_stack_bb", Value::from(20)),
+                ("seed", Value::from(seed)),
+            ]),
             &Config::default(),
         )
         .unwrap()
@@ -2107,17 +2318,21 @@ mod tests {
         big_blind: i64,
         hands_limit: i64,
     ) -> TexasHoldemEngine {
-        TexasHoldemEngine::new(
+        // 规则测试需要一个可以自由设定的短码桌面；生产路径只允许 20-100 个大盲。
+        // 这里用最小合法建桌参数构造，再覆盖实际筹码、盲注与手数上限。
+        let mut engine = TexasHoldemEngine::new(
             &create_params(&[
                 ("player_count", Value::from(player_count)),
-                ("starting_stack", Value::from(starting_stack)),
-                ("small_blind", Value::from(small_blind)),
-                ("big_blind", Value::from(big_blind)),
-                ("hands_limit", Value::from(hands_limit)),
+                ("starting_stack_bb", Value::from(20)),
             ]),
             &Config::default(),
         )
-        .unwrap()
+        .unwrap();
+        engine.config.starting_stack = starting_stack;
+        engine.config.small_blind = small_blind;
+        engine.config.big_blind = big_blind;
+        engine.config.hands_limit = u32::try_from(hands_limit).unwrap_or(1);
+        engine
     }
 
     fn join(engine: &mut TexasHoldemEngine, name: &str) -> Player {
@@ -2200,6 +2415,57 @@ mod tests {
         invoke(engine, player, "state", None)
     }
 
+    /// 用公共动作打一手两人桌：翻牌前跟注/过牌，之后三条街都过牌，直到摊牌。
+    ///
+    /// 返回开手时的底牌、翻牌/转牌/河牌后的公共牌，以及 `last_hand` 结算时的
+    /// 最终公共牌。行动顺序按引擎当前回合读取，因此第二手庄家轮转后仍然正确。
+    fn play_one_hand(
+        engine: &mut TexasHoldemEngine,
+    ) -> (Vec<Vec<Card>>, Vec<Vec<Card>>, Vec<Card>) {
+        let holes = engine
+            .seats
+            .iter()
+            .map(|seat| seat.hole.clone())
+            .collect::<Vec<_>>();
+        let player = |engine: &TexasHoldemEngine, seat: usize| Player {
+            seat,
+            token: engine.seats[seat].token.clone(),
+        };
+
+        let first = engine.current_turn().expect("翻牌前必须有人行动");
+        let second = 1 - first;
+        let first_player = player(engine, first);
+        let second_player = player(engine, second);
+        act(engine, &first_player, "call").unwrap();
+        act(engine, &second_player, "check").unwrap();
+
+        let mut boards = vec![engine.board().to_vec()];
+        for _ in 0..2 {
+            let first = engine.current_turn().expect("每条街都必须有人行动");
+            let second = 1 - first;
+            let first_player = player(engine, first);
+            let second_player = player(engine, second);
+            act(engine, &first_player, "check").unwrap();
+            act(engine, &second_player, "check").unwrap();
+            boards.push(engine.board().to_vec());
+        }
+
+        let first = engine.current_turn().expect("河牌仍有人行动");
+        let second = 1 - first;
+        let first_player = player(engine, first);
+        let second_player = player(engine, second);
+        act(engine, &first_player, "check").unwrap();
+        act(engine, &second_player, "check").unwrap();
+
+        let last_board = last_hand(engine)["board"]
+            .as_array()
+            .expect("摊牌后 last_hand 必须带公共牌")
+            .iter()
+            .map(|card| Card::parse(card.as_str().unwrap()).unwrap())
+            .collect();
+        (holes, boards, last_board)
+    }
+
     fn stacks(engine: &TexasHoldemEngine) -> Vec<i64> {
         engine.seats.iter().map(Seat::stack).collect()
     }
@@ -2226,57 +2492,39 @@ mod tests {
         for (key, value) in [
             ("player_count", Value::from(1)),
             ("player_count", Value::from(9)),
-            ("small_blind", Value::from(0)),
-            ("big_blind", Value::from(10)),
-            ("starting_stack", Value::from(10)),
-            ("hands_limit", Value::from(0)),
+            ("starting_stack_bb", Value::from(19)),
+            ("starting_stack_bb", Value::from(101)),
             ("player_count", Value::Bool(true)),
-            ("small_blind", Value::String("10".to_owned())),
+            ("starting_stack_bb", Value::String("100".to_owned())),
         ] {
             let params = create_params(&[(key, value.clone())]);
             let result = TexasHoldemEngine::new(&params, &config);
             assert!(result.is_err(), "{key}={value} 必须被拒绝");
         }
-        let params = create_params(&[
-            ("player_count", Value::from(8)),
-            ("starting_stack", Value::from(20)),
-            ("small_blind", Value::from(10)),
-            ("big_blind", Value::from(20)),
-            ("hands_limit", Value::from(1)),
-        ]);
-        let engine = TexasHoldemEngine::new(&params, &config).unwrap();
-        assert_eq!(engine.table().player_count, 8);
-        assert_eq!(engine.table().starting_stack, 20);
 
-        // 筹码上界：`MAX_CHIPS` 合法，多一个单位拒绝。超界会在 join 时让
-        // `min_raise_to` 的加法溢出，所以必须在构造时挡住。
-        let params = create_params(&[("starting_stack", Value::from(MAX_CHIPS))]);
-        assert!(TexasHoldemEngine::new(&params, &config).is_ok());
-        let params = create_params(&[("starting_stack", Value::from(MAX_CHIPS + 1))]);
-        assert!(TexasHoldemEngine::new(&params, &config).is_err());
+        for (key, hint) in [
+            ("small_blind", "盲注固定"),
+            ("big_blind", "盲注固定"),
+            ("starting_stack", "starting_stack_bb"),
+            ("hands_limit", "手数上限固定"),
+        ] {
+            let error = TexasHoldemEngine::new(&create_params(&[(key, Value::from(10))]), &config)
+                .unwrap_err();
+            assert!(error.contains(key), "报错必须点名旧参数 {key}: {error}");
+            assert!(error.contains(hint), "报错必须给出替代方式 {hint}: {error}");
+        }
 
-        // 小盲的下界是 1（含）：`<` 写成 `<=` 会把合法下界拒掉。
-        let params = create_params(&[
-            ("small_blind", Value::from(1)),
-            ("big_blind", Value::from(2)),
-            ("starting_stack", Value::from(2)),
-        ]);
-        assert!(
-            TexasHoldemEngine::new(&params, &config).is_ok(),
-            "small_blind=1 是合法下界"
-        );
-
-        let huge = 5_000_000_000_000_000_000_i64;
-        let params = create_params(&[
-            ("player_count", Value::from(2)),
-            ("small_blind", Value::from(1)),
-            ("big_blind", Value::from(huge)),
-            ("starting_stack", Value::from(huge)),
-        ]);
-        assert!(
-            TexasHoldemEngine::new(&params, &config).is_err(),
-            "超界筹码必须在构造时拒绝，不能在 join 或视图里溢出"
-        );
+        // 两个边界都包含：19/101 拒绝，20/100 接受。
+        for bb in [MIN_STARTING_STACK_BB, MAX_STARTING_STACK_BB] {
+            let params = create_params(&[
+                ("player_count", Value::from(8)),
+                ("starting_stack_bb", Value::from(bb)),
+            ]);
+            let engine = TexasHoldemEngine::new(&params, &config).unwrap();
+            assert_eq!(engine.table().player_count, 8);
+            assert_eq!(engine.table().starting_stack_bb, bb);
+            assert_eq!(engine.table().starting_stack, BIG_BLIND * i64::from(bb));
+        }
 
         // 越界报错必须显示调用方实际传入的值，而不是转换失败的哨兵值。
         let error = TexasHoldemEngine::new(
@@ -2286,11 +2534,181 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("-2"), "报错要显示原始输入: {error}");
         let error = TexasHoldemEngine::new(
-            &create_params(&[("hands_limit", Value::from(5_000_000_000_i64))]),
+            &create_params(&[("starting_stack_bb", Value::from(500))]),
             &config,
         )
         .unwrap_err();
-        assert!(error.contains("5000000000"), "报错要显示原始输入: {error}");
+        assert!(error.contains("500"), "报错要显示原始输入: {error}");
+        let error = TexasHoldemEngine::new(&create_params(&[("seed", Value::from(-1))]), &config)
+            .unwrap_err();
+        assert!(error.contains("-1"), "报错要显示原始输入: {error}");
+    }
+
+    #[test]
+    fn production_defaults_use_fixed_blinds_and_100bb() {
+        let engine = TexasHoldemEngine::new(&CreateParams::default(), &Config::default()).unwrap();
+        let table = engine.table();
+        assert_eq!(table.player_count, 2);
+        assert_eq!(table.starting_stack_bb, 100);
+        assert_eq!(table.starting_stack, 200);
+        assert_eq!(table.small_blind(), 1);
+        assert_eq!(table.big_blind(), 2);
+        assert_eq!(table.hands_limit, 50);
+        assert_eq!(CHIP_DENOMINATIONS, [1, 5, 25]);
+    }
+
+    #[test]
+    fn normalized_setup_materializes_defaults_but_not_the_seed() {
+        let engine = TexasHoldemEngine::new(&CreateParams::default(), &Config::default()).unwrap();
+        let setup = engine
+            .normalized_setup()
+            .expect("德州必须提供规范化建桌参数");
+        assert_eq!(setup.get("player_count"), Some(&Value::from(2)));
+        assert_eq!(setup.get("starting_stack_bb"), Some(&Value::from(100)));
+        assert!(
+            setup.get("seed").is_none(),
+            "seed 不应影响大厅匹配: {setup:?}"
+        );
+    }
+
+    #[test]
+    fn seed_is_reproducible_and_each_hand_uses_a_different_seed() {
+        let max_seed = TexasHoldemEngine::new(
+            &create_params(&[("seed", Value::from(u64::MAX))]),
+            &Config::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            max_seed.seed(),
+            u64::MAX,
+            "seed 是 u64，不能把高半区误判成非法"
+        );
+
+        let mut first = seed_engine(20_261_129);
+        let mut second = seed_engine(20_261_129);
+        let _p1 = join_all(&mut first, 2);
+        let _p2 = join_all(&mut second, 2);
+
+        assert_eq!(first.admin_view()["seed"], Value::from(20_261_129_u64));
+        assert!(first.public_view().get("seed").is_none());
+        assert!(first.sensitive_keys().contains(&"seed"));
+        assert_ne!(
+            hand_seed(first.seed(), 1),
+            hand_seed(first.seed(), 2),
+            "同一局每一手必须使用不同种子"
+        );
+
+        // 同一 seed + 同一动作序列：第一手的底牌、三条街公共牌、结算牌面全部一致。
+        let (first_holes_a, first_boards_a, first_last_board_a) = play_one_hand(&mut first);
+        let (first_holes_b, first_boards_b, first_last_board_b) = play_one_hand(&mut second);
+        assert_eq!(first_holes_a, first_holes_b, "同一 seed 必须复现同一底牌");
+        assert_eq!(
+            first_boards_a, first_boards_b,
+            "同一 seed 必须复现同一公共牌"
+        );
+        assert_eq!(
+            first_last_board_a, first_last_board_b,
+            "同一 seed 必须复现同一结算牌面"
+        );
+
+        // 第二手重新洗牌：同 seed 仍然可复现，但与第一手不同。
+        let (second_holes_a, second_boards_a, second_last_board_a) = play_one_hand(&mut first);
+        let (second_holes_b, second_boards_b, second_last_board_b) = play_one_hand(&mut second);
+        assert_eq!(second_holes_a, second_holes_b, "第二手也必须可复现");
+        assert_eq!(second_boards_a, second_boards_b, "第二手公共牌也必须可复现");
+        assert_eq!(
+            second_last_board_a, second_last_board_b,
+            "第二手结算牌面也必须可复现"
+        );
+        assert_ne!(
+            first_holes_a, second_holes_a,
+            "第一手与第二手的底牌必须不同"
+        );
+        assert_ne!(
+            first_boards_a, second_boards_a,
+            "第一手与第二手的公共牌必须不同"
+        );
+        assert_ne!(
+            first_last_board_a, second_last_board_a,
+            "第一手与第二手的结算牌面必须不同"
+        );
+        assert_eq!(first.hand_no, 3, "两手结束后应进入第三手");
+    }
+
+    #[test]
+    fn prompts_show_every_seat_contribution_last_action_and_side_pots() {
+        let mut engine = engine_with(3);
+        let players = join_all(&mut engine, 3);
+        // 造一个主池 + 边池：0 号跟注 20，1 号加注到 60，2 号弃牌。
+        act(&mut engine, &players[0], "call").unwrap();
+        raise_to(&mut engine, &players[1], 60).unwrap();
+        act(&mut engine, &players[2], "fold").unwrap();
+
+        let prompt = state(&mut engine, &players[0]).unwrap().prompt;
+        for required in [
+            "0: P0 · 筹码 980 · 本轮 20 · 本手 20 · 在场 · 最后动作 座位 0 跟注 20",
+            "1: P1 · 筹码 940 · 本轮 60 · 本手 60 · 在场 · 最后动作 座位 1 加注到 60",
+            "2: P2 · 筹码 980 · 本轮 20 · 本手 20 · 已弃牌 · 最后动作 座位 2 弃牌",
+            "主池 60（争夺: 0,1）；边池 1 40（争夺: 1）",
+            "当前下注: 60 · 需要跟注: 40 · 最小加注到: 100",
+            "筹码面额 1/5/25",
+            "最近动作**\n小盲 10\n大盲 20\n座位 0 跟注 20\n座位 1 加注到 60\n座位 2 弃牌",
+        ] {
+            assert!(
+                prompt.contains(required),
+                "提示词缺少 {required}:\n{prompt}"
+            );
+        }
+        assert!(
+            prompt.contains("加注") && prompt.contains("跟注") && prompt.contains("弃牌"),
+            "提示词必须说明动作是加注、跟注还是弃牌:\n{prompt}"
+        );
+
+        // 跟注后进入翻牌：本轮投入归零、本手累计保留，边池金额变化。
+        act(&mut engine, &players[0], "call").unwrap();
+        let prompt = state(&mut engine, &players[0]).unwrap().prompt;
+        for required in [
+            "等待 P1 行动中",
+            "0: P0 · 筹码 940 · 本轮 0 · 本手 60 · 在场 · 最后动作 座位 0 跟注 40",
+            "2: P2 · 筹码 980 · 本轮 0 · 本手 20 · 已弃牌 · 最后动作 座位 2 弃牌",
+            "主池 60（争夺: 0,1）；边池 1 80（争夺: 0,1）",
+            "当前下注: 0 · 需要跟注: 0 · 最小加注到: 20",
+            "你的最后动作: 座位 0 跟注 40",
+            "最近动作**\n座位 0 跟注 20\n座位 1 加注到 60\n座位 2 弃牌\n座位 0 跟注 40\n翻牌：",
+        ] {
+            assert!(
+                prompt.contains(required),
+                "翻牌后提示词缺少 {required}:\n{prompt}"
+            );
+        }
+
+        // 已弃牌玩家不能行动，提示词不能显示一个他无法执行的跟注额。
+        let folded = state(&mut engine, &players[2]).unwrap().prompt;
+        assert!(
+            folded.contains("需要跟注: 0"),
+            "弃牌玩家的需要跟注必须为 0:\n{folded}"
+        );
+    }
+
+    #[test]
+    fn prompt_marks_all_in_and_out_seats() {
+        let mut engine = table_engine(3, 100, 10, 20, 50);
+        let players = join_all(&mut engine, 3);
+        act(&mut engine, &players[0], "all_in").unwrap();
+        let prompt = state(&mut engine, &players[1]).unwrap().prompt;
+        assert!(
+            prompt.contains("0: P0 · 筹码 0 · 本轮 100 · 本手 100 · 全下"),
+            "全下座位必须明确标记:\n{prompt}"
+        );
+
+        // 出局状态由生命周期维护；这里只验证提示词对 out 分支的渲染。
+        engine.seats[2].out = true;
+        engine.seats[2].stack = 0;
+        let prompt = state(&mut engine, &players[1]).unwrap().prompt;
+        assert!(
+            prompt.contains("2: P2 · 筹码 0 · 本轮 20 · 本手 20 · 出局"),
+            "出局座位必须明确标记:\n{prompt}"
+        );
     }
 
     #[test]
@@ -3013,8 +3431,14 @@ mod tests {
             hand.get("showdown").is_none(),
             "只剩一人未弃牌时直接收池，不亮牌: {hand}"
         );
-        assert!(!hand.to_string().contains("As"), "{hand}");
-        assert!(!hand.to_string().contains("Ks"), "{hand}");
+        assert!(
+            !hand.to_string().contains(&card("As").to_string()),
+            "{hand}"
+        );
+        assert!(
+            !hand.to_string().contains(&card("Ks").to_string()),
+            "{hand}"
+        );
         assert_eq!(
             hand["stacks"],
             json!([990, 1010]),
@@ -3131,7 +3555,10 @@ mod tests {
         let showdown = hand["showdown"].as_array().unwrap();
         assert_eq!(showdown.len(), 2);
         assert_eq!(showdown[0]["seat"], Value::from(0));
-        assert_eq!(showdown[0]["hole"], json!(["As", "Ad"]));
+        assert_eq!(
+            showdown[0]["hole"],
+            json!([card("As").to_string(), card("Ad").to_string()])
+        );
         assert!(showdown[0]["hand"].as_str().unwrap().contains("一对"));
     }
 
@@ -3304,21 +3731,96 @@ mod tests {
             &["2c", "7h", "9s", "Jd", "3c"],
         );
         let public = public_text(&engine);
-        assert!(!public.contains("As"), "公开视图不能出现底牌: {public}");
-        assert!(!public.contains("Ks"), "公开视图不能出现对手底牌: {public}");
+        for text in ["As", "Ks"] {
+            assert!(
+                !public.contains(&card(text).to_string()),
+                "公开视图不能出现底牌 {text}: {public}"
+            );
+        }
         assert!(!public.contains("hole_cards"), "{public}");
         assert_eq!(
             state(&mut engine, &players[0]).unwrap().private["your_hole_cards"],
-            json!(["As", "Ah"])
+            json!([card("As").to_string(), card("Ah").to_string()])
         );
         assert_eq!(
             state(&mut engine, &players[1]).unwrap().private["your_hole_cards"],
-            json!(["Ks", "Kh"])
+            json!([card("Ks").to_string(), card("Kh").to_string()])
         );
 
         let admin = engine.admin_view();
         assert_eq!(admin["deck"].as_array().unwrap().len(), 43);
-        assert_eq!(admin["hole_cards"], json!([["As", "Ah"], ["Ks", "Kh"]]));
+        assert_eq!(
+            admin["hole_cards"],
+            json!([
+                [card("As").to_string(), card("Ah").to_string()],
+                [card("Ks").to_string(), card("Kh").to_string()]
+            ])
+        );
+    }
+
+    #[test]
+    fn unicode_cards_reach_every_output_surface() {
+        let mut engine = engine_with(2);
+        let players = join_all_with_script(
+            &mut engine,
+            2,
+            &[("As", "Ah"), ("Ks", "Kh")],
+            &["2c", "7h", "9s", "Jd", "3c"],
+        );
+
+        let private = state(&mut engine, &players[0]).unwrap().private;
+        assert_eq!(
+            private["your_hole_cards"],
+            json!(["\u{1F0A1}", "\u{1F0B1}"]),
+            "私有视图必须输出 Unicode 牌面"
+        );
+
+        let admin = engine.admin_view();
+        assert_eq!(
+            admin["hole_cards"][0],
+            json!(["\u{1F0A1}", "\u{1F0B1}"]),
+            "admin 视图必须输出 Unicode 牌面"
+        );
+
+        act(&mut engine, &players[0], "call").unwrap();
+        act(&mut engine, &players[1], "check").unwrap();
+        assert_eq!(
+            engine.public_view()["board"],
+            json!(["\u{1F0D2}", "\u{1F0B7}", "\u{1F0A9}"]),
+            "公开视图的公共牌必须是 Unicode"
+        );
+        let prompt = state(&mut engine, &players[1]).unwrap().prompt;
+        assert!(
+            prompt.contains("\u{1F0D2}"),
+            "提示词必须输出 Unicode 公共牌:\n{prompt}"
+        );
+
+        for _ in 0..3 {
+            act(&mut engine, &players[1], "check").unwrap();
+            act(&mut engine, &players[0], "check").unwrap();
+        }
+        let hand = last_hand(&engine);
+        assert_eq!(
+            hand["board"],
+            json!([
+                "\u{1F0D2}",
+                "\u{1F0B7}",
+                "\u{1F0A9}",
+                "\u{1F0CB}",
+                "\u{1F0D3}"
+            ]),
+            "last_hand 的公共牌必须是 Unicode"
+        );
+        assert_eq!(
+            hand["showdown"][0]["hole"],
+            json!(["\u{1F0A1}", "\u{1F0B1}"]),
+            "last_hand 的摊牌底牌必须是 Unicode"
+        );
+        assert_eq!(
+            hand["showdown"][1]["hole"],
+            json!(["\u{1F0AE}", "\u{1F0BE}"]),
+            "last_hand 的摊牌底牌必须是 Unicode"
+        );
     }
 
     #[test]
@@ -3364,8 +3866,14 @@ mod tests {
             .collect();
         assert_eq!(seats, vec![1, 2]);
         let public = public_text(&engine);
-        assert!(!public.contains("Ac"), "弃牌者的底牌不公开: {public}");
-        assert!(public.contains("Ks"), "摊牌者的底牌必须公开: {public}");
+        assert!(
+            !public.contains(&card("Ac").to_string()),
+            "弃牌者的底牌不公开: {public}"
+        );
+        assert!(
+            public.contains(&card("Ks").to_string()),
+            "摊牌者的底牌必须公开: {public}"
+        );
     }
 
     #[test]
@@ -3756,7 +4264,9 @@ mod tests {
             "公共牌标签必须带街名: {labels_after_flop:?}"
         );
         assert!(
-            labels_after_flop.iter().any(|label| label.contains("2c")),
+            labels_after_flop
+                .iter()
+                .any(|label| label.contains(&card("2c").to_string())),
             "公共牌标签必须带牌面: {labels_after_flop:?}"
         );
 
@@ -3871,14 +4381,16 @@ mod tests {
         let admin = engine.admin_view();
         assert!(admin.get("hole_cards").is_some());
         assert!(admin.get("deck").is_some());
+        assert!(admin.get("seed").is_some());
         assert_eq!(admin["deck"].as_array().unwrap().len(), 52);
         assert!(engine.public_view().get("hole_cards").is_none());
         assert!(engine.public_view().get("deck").is_none());
+        assert!(engine.public_view().get("seed").is_none());
     }
 
     #[test]
     fn a_waiting_view_reports_the_table_but_no_cards() {
-        let engine = engine_with(2);
+        let engine = TexasHoldemEngine::new(&CreateParams::default(), &Config::default()).unwrap();
         let public = engine.public_view();
         assert_eq!(public["phase"], "waiting");
         assert_eq!(public["dealer"], Value::Null);
@@ -3887,7 +4399,11 @@ mod tests {
         assert_eq!(public["board"], json!([]));
         assert_eq!(public["current_turn"], Value::Null);
         assert_eq!(public["table"]["seats"], Value::from(2));
-        assert_eq!(public["table"]["big_blind"], Value::from(20));
+        assert_eq!(public["table"]["starting_stack"], Value::from(200));
+        assert_eq!(public["table"]["starting_stack_bb"], Value::from(100));
+        assert_eq!(public["table"]["small_blind"], Value::from(1));
+        assert_eq!(public["table"]["big_blind"], Value::from(2));
+        assert_eq!(public["table"]["chip_denominations"], json!([1, 5, 25]));
         assert_eq!(public["players"], json!([]));
     }
 }

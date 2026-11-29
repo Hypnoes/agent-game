@@ -618,6 +618,65 @@ async fn the_admin_websocket_rejects_missing_and_wrong_tokens() {
 // ═══════════════════════════════════════════
 
 #[tokio::test]
+async fn a_conflicting_stack_bb_opens_a_new_table_over_mcp() {
+    // 第一人定桌后，后来者传了不同的 starting_stack_bb 必须另开一桌；
+    // 连接缓存不能把这次 join 拉回旧桌。
+    let server = Server::start().await;
+    let session = server.handshake().await;
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"player_name": "Alice", "player_count": 2, "starting_stack_bb": 20}),
+        )
+        .await;
+    assert!(!error, "{text}");
+    assert_eq!(server.state.manager.len(), 1);
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"player_name": "Bob", "starting_stack_bb": 100}),
+        )
+        .await;
+    assert!(!error, "{text}");
+    assert_eq!(
+        server.state.manager.len(),
+        2,
+        "starting_stack_bb 冲突必须另开一桌，而不是被连接缓存拉回旧桌"
+    );
+}
+
+#[tokio::test]
+async fn removed_table_parameters_are_rejected_over_mcp() {
+    let server = Server::start().await;
+    let session = server.handshake().await;
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"player_name": "Alice", "player_count": 2}),
+        )
+        .await;
+    assert!(!error, "{text}");
+    assert_eq!(server.state.manager.len(), 1);
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"player_name": "Bob", "small_blind": 10}),
+        )
+        .await;
+    assert!(error, "旧参数必须被拒绝: {text}");
+    assert!(text.contains("small_blind"), "{text}");
+    assert!(text.contains("不再是建桌参数"), "{text}");
+    assert_eq!(server.state.manager.len(), 1, "非法请求不能新建对局");
+}
+
+#[tokio::test]
 async fn a_texas_holdem_table_can_be_played_through_mcp() {
     // `texas_holdem_action` 的工具名后缀是 "action"，真正的动词在参数里。
     // 这条用例走真实的 MCP 调用链，证明引擎接受这种形状。

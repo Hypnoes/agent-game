@@ -25,12 +25,16 @@
 //! # 公开面
 //!
 //! - [`TexasHoldemEngine`]：引擎实现，注册在 `agent-game-server` 的 `build_registry()`。
-//! - [`TableConfig`]：建桌参数（座位数、初始筹码、盲注、手数上限）的只读形式。
+//! - [`TableConfig`]：建桌参数（座位数、按大盲计的初始筹码、固定盲注与手数上限）
+//!   的只读形式。
 //! - [`tools`]：三个 MCP 工具声明。
 //! - [`cards`] / [`hand`] / [`pot`]：牌、牌型与边池的纯函数，供引擎与测试使用。
 //!
 //! # 模块级约束
 //!
+//! - 盲注固定为 1/2，筹码面额为 1/5/25；建桌只接受座位数（2-8）与初始筹码
+//!   （20-100 个大盲）。第一人的参数会物化进大厅匹配配置。
+//! - 牌面对外使用 Unicode 扑克牌字符；洗牌由会话种子与手号派生，可复现且每手不同。
 //! - 私有信息只经 `player_view` 与 `admin_view` 出口；`public_view` 不包含任何未公开
 //!   底牌，摊牌后公开的部分写在 `last_hand.showdown` 里。
 //! - 筹码守恒贯穿每一手：发牌与结算之间，玩家筹码总和加池额等于入座玩家的初始筹码
@@ -44,6 +48,6 @@ pub mod hand;
 pub mod pot;
 
 pub use cards::{Card, Deck, Suit};
-pub use engine::{TableConfig, TexasHoldemEngine, tools};
+pub use engine::{TableConfig, TexasHoldemEngine, tools, validate_create_params};
 pub use hand::{HandCategory, HandRank, evaluate_best, evaluate_five};
 pub use pot::{Contribution, Pot, PotSplit, distribute, layers, split};

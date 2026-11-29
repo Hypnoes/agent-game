@@ -1,9 +1,10 @@
 //! 大厅：把一个请求匹配到已有对局，或新建一桌。
 //!
 //! 复用顺序（与 Python 版一致）：
+//! 0. 先运行注册表声明的建桌参数校验；非法请求直接失败，不进入匹配。
 //! 1. 带 `player_token` 且命中某个**同类型、未结束**对局里的玩家 → 回到那一局。
 //! 2. 多人游戏里有一个 `waiting` 且创建参数兼容的对局 → 加入那一桌。
-//! 3. 否则新建。
+//! 3. 否则新建；新对局采用引擎的 `normalized_setup()` 作为匹配配置。
 //!
 //! 这段逻辑住在独立文件里，是因为"匹配"与"超时结算"各有独立不变量
 //! （AGENTS.md 第 3 条 vs 第 9/10 条），混在一个 impl 里时改一处必须读另一处。
@@ -20,13 +21,14 @@ use agent_game_server_infra::params::CreateParams;
 impl GameManager {
     /// 创建或复用一个 session。
     ///
-    /// 复用顺序（与 Python 版一致）：
+    /// 顺序：
+    /// 0. 校验建桌参数（若注册表声明了校验器）。
     /// 1. 带 `player_token` 且命中某个**同类型、未结束**对局里的玩家 → 回到那一局。
     /// 2. 多人游戏里有一个 `waiting` 且创建参数兼容的对局 → 加入那一桌。
-    /// 3. 否则新建。
+    /// 3. 否则新建；`Session.setup` 采用引擎的规范化建桌参数。
     ///
     /// # Errors
-    /// 未知游戏类型，或构造函数拒绝了参数。
+    /// 未知游戏类型、建桌参数校验失败，或构造函数拒绝了参数。
     pub async fn create(
         &self,
         game_type: &str,
@@ -53,6 +55,14 @@ impl GameManager {
         // `player_token` 的时期被掩盖了——那时 `player_name` 根本到不了这里；
         // 把创建参数改成整体透传之后它立刻现形。
         setup.raw.remove("player_name");
+
+        // 校验必须发生在匹配之前：否则非法参数会被“并进已有等待桌”的快捷路径
+        // 绕过，同一个请求是否报错取决于当前有没有空桌。
+        if let Some(meta) = self.registry.get(game_type)
+            && let Some(validate) = meta.validate_create
+        {
+            validate(&setup)?;
+        }
 
         let existing = self.session_list();
 
@@ -93,6 +103,9 @@ impl GameManager {
 
         // 3. 新建
         let engine = self.registry.create(game_type, &setup, &self.config)?;
+        // 引擎可以把默认值物化进匹配配置；这样第一人省略的参数不会被后来者的
+        // 显式值当成“兼容”。只影响匹配，不影响已构造的引擎。
+        let setup = engine.normalized_setup().unwrap_or(setup);
         let Some(meta) = self.registry.get(game_type) else {
             return Err(format!("未知游戏类型: {game_type}"));
         };
