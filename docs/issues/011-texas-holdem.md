@@ -38,11 +38,11 @@
 |---|---|---|---|
 | `player_count` | 2 | 2-8 | 满员自动开局；第一人定桌 |
 | `starting_stack_bb` | 100 | 20-100 | 每名玩家的初始筹码，按大盲倍数计；实际筹码 = 该值 × 2 |
-| `seed` | 随机 | u64 | 可选：仅用于复现/诊断，不参与桌面匹配 |
 
 盲注固定为小盲 1、大盲 2，筹码面额为 1/5/25，手数上限固定为 50。旧的
 `starting_stack` / `small_blind` / `big_blind` / `hands_limit` 作为建桌参数会被
-拒绝并给出迁移提示。
+拒绝并给出迁移提示。`seed` 由服务端随机生成，普通建桌不接受客户端指定；
+`admin_view` 暴露本局 seed，供审查与复现。
 
 参数解析失败（类型错误、超出各自范围）时构造函数返回错误文本，由框架翻译成
 客户端错误。第一人的建桌参数会物化进匹配配置：后来者不传参数可加入；传了不同的
@@ -170,13 +170,13 @@
   "current_turn": 0,
   "players": [
     {"seat": 0, "name": "A", "stack": 199, "street_bet": 1, "total_bet": 1,
-     "folded": false, "all_in": false, "out": false, "last_action": "小盲 1"},
+     "folded": false, "all_in": false, "out": false, "last_action": "座位 0 小盲 1"},
     {"seat": 1, "name": "B", "stack": 198, "street_bet": 2, "total_bet": 2,
-     "folded": false, "all_in": false, "out": false, "last_action": "大盲 2"}
+     "folded": false, "all_in": false, "out": false, "last_action": "座位 1 大盲 2"}
   ],
   "action_log": [
-    {"type": "blind", "seat": 0, "amount": 1, "label": "小盲 1"},
-    {"type": "blind", "seat": 1, "amount": 2, "label": "大盲 2"}
+    {"type": "blind", "seat": 0, "amount": 1, "label": "座位 0 小盲 1"},
+    {"type": "blind", "seat": 1, "amount": 2, "label": "座位 1 大盲 2"}
   ],
   "last_hand": null,
   "winner": null
@@ -248,7 +248,7 @@
   "your_stack": 199,
   "your_street_bet": 1,
   "your_total_bet": 1,
-  "your_last_action": "小盲 1",
+  "your_last_action": "座位 0 小盲 1",
   "to_call": 1,
   "min_raise_to": 4,
   "max_raise_to": 200,

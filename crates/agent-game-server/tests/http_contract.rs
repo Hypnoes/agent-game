@@ -692,6 +692,59 @@ async fn a_positive_budget_actually_waits() {
 // ═══════════════════════════════════════════
 
 #[tokio::test]
+async fn a_texas_join_rejects_removed_params_and_seed_over_rest() {
+    let app = create_app(state());
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/games/texas_holdem",
+        Some(r#"{"player_count": 2}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    for (payload, hint) in [
+        (
+            json!({"action": "join", "player_name": "A", "small_blind": 10}),
+            "small_blind",
+        ),
+        (
+            json!({"action": "join", "player_name": "A", "big_blind": 20}),
+            "big_blind",
+        ),
+        (
+            json!({"action": "join", "player_name": "A", "starting_stack": 1000}),
+            "starting_stack",
+        ),
+        (
+            json!({"action": "join", "player_name": "A", "hands_limit": 1}),
+            "hands_limit",
+        ),
+        (
+            json!({"action": "join", "player_name": "A", "seed": 1}),
+            "seed",
+        ),
+    ] {
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/games/{sid}/actions"),
+            Some(&payload.to_string()),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload} -> {body}");
+        assert_eq!(body["error"]["code"], "invalid_input", "{body}");
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains(hint),
+            "{payload} 的报错必须点名 {hint}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_texas_holdem_table_can_be_played_over_rest() {
     let app = create_app(state());
     let (status, created) = call(

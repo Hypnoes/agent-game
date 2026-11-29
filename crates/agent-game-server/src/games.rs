@@ -182,6 +182,19 @@ pub async fn act(
         return Err(ApiError::poisoned());
     }
 
+    // REST 的 join 与 MCP 的 join 共用注册表校验器：旧参数、越界值或显式 seed
+    // 不能因为直接落到已存在的 session 上就被静默接受。
+    if action == "join" {
+        let mut setup = params.clone();
+        setup.remove("player_name");
+        setup.remove("player_token");
+        if let Some(meta) = state.manager.registry().get(session.game_type)
+            && let Some(validate) = meta.validate_create
+        {
+            validate(&CreateParams::new(setup)).map_err(ApiError::invalid)?;
+        }
+    }
+
     if action == "state" {
         return state_action(&state, &session, params).await;
     }

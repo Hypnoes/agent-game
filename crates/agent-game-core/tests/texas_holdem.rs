@@ -341,6 +341,91 @@ async fn removed_table_parameters_are_rejected_through_the_lobby() {
 }
 
 #[tokio::test]
+async fn non_default_first_player_params_are_materialized() {
+    let manager = texas_manager();
+    let now = Instant::now();
+
+    // 只显式给座位数：默认 100BB 必须被物化，20BB 请求不能并进这张桌。
+    let seats_only = manager
+        .create(
+            "texas_holdem",
+            create_params(&[("player_count", Value::from(3))]),
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        seats_only.setup.get("player_count"),
+        Some(&Value::from(3)),
+        "显式座位数必须保留"
+    );
+    assert_eq!(
+        seats_only.setup.get("starting_stack_bb"),
+        Some(&Value::from(100)),
+        "省略的初始筹码必须被物化为默认 100BB"
+    );
+    let different_stack = manager
+        .create(
+            "texas_holdem",
+            create_params(&[
+                ("player_count", Value::from(3)),
+                ("starting_stack_bb", Value::from(20)),
+            ]),
+            now,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        different_stack.id, seats_only.id,
+        "显式 20BB 不能并进物化了 100BB 的桌子"
+    );
+
+    // 只显式给初始筹码：默认座位数必须被物化。
+    let second_manager = texas_manager();
+    let stack_only = second_manager
+        .create(
+            "texas_holdem",
+            create_params(&[("starting_stack_bb", Value::from(20))]),
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stack_only.setup.get("starting_stack_bb"),
+        Some(&Value::from(20)),
+        "显式初始筹码必须保留"
+    );
+    assert_eq!(
+        stack_only.setup.get("player_count"),
+        Some(&Value::from(2)),
+        "省略的座位数必须被物化为默认 2"
+    );
+    let different_seats = second_manager
+        .create(
+            "texas_holdem",
+            create_params(&[
+                ("player_count", Value::from(3)),
+                ("starting_stack_bb", Value::from(20)),
+            ]),
+            now,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        different_seats.id, stack_only.id,
+        "显式 3 人不能并进物化了 2 人的桌子"
+    );
+    assert_eq!(
+        different_seats.setup.get("player_count"),
+        Some(&Value::from(3))
+    );
+    assert_eq!(
+        different_seats.setup.get("starting_stack_bb"),
+        Some(&Value::from(20))
+    );
+}
+
+#[tokio::test]
 async fn a_finished_table_is_not_reused_for_matching() {
     let manager = texas_manager_with_hand_limit(Some(1));
     let now = Instant::now();

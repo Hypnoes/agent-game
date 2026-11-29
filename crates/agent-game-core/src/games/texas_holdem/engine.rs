@@ -50,7 +50,7 @@ const MIN_STARTING_STACK_BB: u32 = 20;
 const MAX_STARTING_STACK_BB: u32 = 100;
 const DEFAULT_STARTING_STACK_BB: u32 = 100;
 
-/// 一手牌固定打多少手后按筹码判胜。不作为客户端建桌参数。
+/// 一局固定打多少手后按筹码判胜。不作为客户端建桌参数。
 const DEFAULT_HANDS_LIMIT: u32 = 50;
 
 fn shared_prompts() -> &'static PromptStore {
@@ -58,34 +58,15 @@ fn shared_prompts() -> &'static PromptStore {
     PROMPTS.get_or_init(|| PromptStore::new(PROMPT_TOML))
 }
 
-/// 解析可选的会话种子。
-fn seed_value(params: &CreateParams) -> Result<Option<u64>, String> {
-    match params.get("seed") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) => number
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| format!("seed 必须是 0 到 {} 的整数，收到: {number}", u64::MAX)),
-        Some(other) => Err(format!(
-            "seed 必须是 0 到 {} 的整数，收到: {other}",
-            u64::MAX
-        )),
-    }
-}
-
 /// 校验建桌参数。大厅在匹配之前调用它，避免非法参数被“并进等待桌”绕过。
 ///
+/// `seed` 不是普通建桌参数：显式 seed 能让调用方预先算出整局牌序，因此只允许
+/// 测试/诊断构建通过 `set_seed` 注入。普通请求带 `seed` 会被拒绝。
+///
 /// # Errors
-/// 建桌参数类型/范围非法，或使用了已删除的旧参数。
+/// 建桌参数类型/范围非法、使用了已删除的旧参数，或尝试指定 `seed`。
 pub fn validate_create_params(params: &CreateParams) -> Result<(), String> {
-    TableConfig::from_create_params(params)?;
-    seed_value(params)?;
-    Ok(())
-}
-
-/// 会话种子：显式传入则用于复现，否则由服务端随机生成。
-fn seed_from_params(params: &CreateParams) -> Result<u64, String> {
-    Ok(seed_value(params)?.unwrap_or_else(|| rand::rng().random()))
+    TableConfig::from_create_params(params).map(|_| ())
 }
 
 /// 把会话种子与手号混合成这一手的洗牌种子。
@@ -103,8 +84,8 @@ fn hand_seed(base: u64, hand_no: u32) -> u64 {
 /// 省略的键不参与匹配，玩家会并进已有的等待桌。
 ///
 /// 盲注固定为 1/2，筹码面额为 1/5/25。客户端只能选择座位数与按大盲计的初始
-/// 筹码；`seed` 是可选诊断参数，只用于复现/诊断，不参与大厅匹配。其余规则由
-/// 服务端固定，避免同一桌出现两套盲注。
+/// 筹码；`seed` 不是普通建桌参数，普通构建会拒绝显式 seed，测试/诊断构建通过
+/// `set_seed` 注入。其余规则由服务端固定，避免同一桌出现两套盲注。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableConfig {
     /// 座位数，2-8。
@@ -125,8 +106,8 @@ impl TableConfig {
     /// 从创建参数解析建桌配置。
     ///
     /// # Errors
-    /// 类型不对、越界，或使用了已删除的旧参数（`small_blind` / `big_blind` /
-    /// `starting_stack` / `hands_limit`）时返回错误文本。
+    /// 类型不对、越界、使用了已删除的旧参数（`small_blind` / `big_blind` /
+    /// `starting_stack` / `hands_limit`），或尝试指定 `seed` 时返回错误文本。
     pub fn from_create_params(params: &CreateParams) -> Result<Self, String> {
         for removed in ["small_blind", "big_blind", "starting_stack", "hands_limit"] {
             if params.raw.contains_key(removed) {
@@ -136,6 +117,9 @@ impl TableConfig {
                      手数上限固定为 {DEFAULT_HANDS_LIMIT}"
                 ));
             }
+        }
+        if params.raw.contains_key("seed") {
+            return Err("seed 仅用于测试/诊断构建，普通建桌使用服务端随机种子".to_owned());
         }
 
         let player_count_raw = params
@@ -310,7 +294,7 @@ impl LogEntry {
 
     fn label(&self) -> String {
         match self {
-            Self::Blind { amount, size, .. } => format!("{size} {amount}"),
+            Self::Blind { seat, amount, size } => format!("座位 {seat} {size} {amount}"),
             Self::Fold { seat, message } => with_message(format!("座位 {seat} 弃牌"), message),
             Self::Check { seat, message } => with_message(format!("座位 {seat} 过牌"), message),
             Self::Call {
@@ -624,7 +608,7 @@ impl TexasHoldemEngine {
     /// 建桌参数不合法时返回错误文本。
     pub fn new(params: &CreateParams, config: &Config) -> Result<Self, String> {
         let table = TableConfig::from_create_params(params)?;
-        let seed = seed_from_params(params)?;
+        let seed = rand::rng().random();
         Ok(Self {
             config: table,
             seed,
@@ -679,6 +663,14 @@ impl TexasHoldemEngine {
         if limit > 0 {
             self.config.hands_limit = limit;
         }
+    }
+
+    /// 覆盖会话种子并按它重洗牌堆。仅供测试/诊断复现。
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn set_seed(&mut self, seed: u64) {
+        self.seed = seed;
+        self.deck = Deck::shuffled_with_seed(seed);
     }
 
     /// 全部座位（含已出局玩家）。
@@ -1723,13 +1715,19 @@ impl TexasHoldemEngine {
 
     /// 最近几条动作，供提示词直接展示。
     fn recent_actions_text(&self, limit: usize) -> String {
-        let start = self.action_log.len().saturating_sub(limit);
-        let recent = &self.action_log[start..];
+        let mut recent: Vec<&LogEntry> = self
+            .action_log
+            .iter()
+            .filter(|entry| entry.seat().is_some())
+            .rev()
+            .take(limit)
+            .collect();
+        recent.reverse();
         if recent.is_empty() {
             return "本手尚未行动".to_owned();
         }
         recent
-            .iter()
+            .into_iter()
             .map(LogEntry::label)
             .collect::<Vec<_>>()
             .join("\n")
@@ -2210,11 +2208,6 @@ pub fn tools() -> Vec<ToolSpec> {
                         "maximum": 100,
                         "default": 100,
                     },
-                    "seed": {
-                        "type": "integer",
-                        "description": "可选：仅用于复现/诊断的会话种子，不参与桌面匹配。",
-                        "minimum": 0,
-                    },
                 },
                 "required": ["player_name"],
             }),
@@ -2300,15 +2293,16 @@ mod tests {
     }
 
     fn seed_engine(seed: u64) -> TexasHoldemEngine {
-        TexasHoldemEngine::new(
+        let mut engine = TexasHoldemEngine::new(
             &create_params(&[
                 ("player_count", Value::from(2)),
                 ("starting_stack_bb", Value::from(20)),
-                ("seed", Value::from(seed)),
             ]),
             &Config::default(),
         )
-        .unwrap()
+        .unwrap();
+        engine.set_seed(seed);
+        engine
     }
 
     fn table_engine(
@@ -2539,9 +2533,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("500"), "报错要显示原始输入: {error}");
-        let error = TexasHoldemEngine::new(&create_params(&[("seed", Value::from(-1))]), &config)
-            .unwrap_err();
-        assert!(error.contains("-1"), "报错要显示原始输入: {error}");
+        let error =
+            validate_create_params(&create_params(&[("seed", Value::from(1))])).unwrap_err();
+        assert!(error.contains("seed"), "普通建桌必须拒绝显式 seed: {error}");
     }
 
     #[test]
@@ -2555,6 +2549,17 @@ mod tests {
         assert_eq!(table.big_blind(), 2);
         assert_eq!(table.hands_limit, 50);
         assert_eq!(CHIP_DENOMINATIONS, [1, 5, 25]);
+    }
+
+    #[test]
+    fn every_table_gets_a_server_generated_seed() {
+        let first = TexasHoldemEngine::new(&CreateParams::default(), &Config::default()).unwrap();
+        let second = TexasHoldemEngine::new(&CreateParams::default(), &Config::default()).unwrap();
+        assert_ne!(
+            first.seed(),
+            second.seed(),
+            "普通建桌必须由服务端生成不同的随机种子"
+        );
     }
 
     #[test]
@@ -2573,15 +2578,16 @@ mod tests {
 
     #[test]
     fn seed_is_reproducible_and_each_hand_uses_a_different_seed() {
-        let max_seed = TexasHoldemEngine::new(
-            &create_params(&[("seed", Value::from(u64::MAX))]),
+        let mut max_seed = TexasHoldemEngine::new(
+            &create_params(&[("player_count", Value::from(2))]),
             &Config::default(),
         )
         .unwrap();
+        max_seed.set_seed(u64::MAX);
         assert_eq!(
             max_seed.seed(),
             u64::MAX,
-            "seed 是 u64，不能把高半区误判成非法"
+            "seed 是 u64，测试/诊断注入不能把高半区误判成非法"
         );
 
         let mut first = seed_engine(20_261_129);
@@ -2652,7 +2658,7 @@ mod tests {
             "主池 60（争夺: 0,1）；边池 1 40（争夺: 1）",
             "当前下注: 60 · 需要跟注: 40 · 最小加注到: 100",
             "筹码面额 1/5/25",
-            "最近动作**\n小盲 10\n大盲 20\n座位 0 跟注 20\n座位 1 加注到 60\n座位 2 弃牌",
+            "最近动作**\n座位 1 小盲 10\n座位 2 大盲 20\n座位 0 跟注 20\n座位 1 加注到 60\n座位 2 弃牌",
         ] {
             assert!(
                 prompt.contains(required),
@@ -2674,13 +2680,25 @@ mod tests {
             "主池 60（争夺: 0,1）；边池 1 80（争夺: 0,1）",
             "当前下注: 0 · 需要跟注: 0 · 最小加注到: 20",
             "你的最后动作: 座位 0 跟注 40",
-            "最近动作**\n座位 0 跟注 20\n座位 1 加注到 60\n座位 2 弃牌\n座位 0 跟注 40\n翻牌：",
+            "最近动作**\n座位 2 大盲 20\n座位 0 跟注 20\n座位 1 加注到 60\n座位 2 弃牌\n座位 0 跟注 40",
         ] {
             assert!(
                 prompt.contains(required),
                 "翻牌后提示词缺少 {required}:\n{prompt}"
             );
         }
+        assert!(
+            !prompt.contains("座位 1 小盲 10"),
+            "最近动作只保留最后 5 条，最旧的小盲不应出现:\n{prompt}"
+        );
+
+        // 过牌也必须作为最后动作出现，而不是只显示状态。
+        act(&mut engine, &players[1], "check").unwrap();
+        let prompt = state(&mut engine, &players[0]).unwrap().prompt;
+        assert!(
+            prompt.contains("1: P1 · 筹码 940 · 本轮 0 · 本手 60 · 在场 · 最后动作 座位 1 过牌"),
+            "过牌的最后动作必须可见:\n{prompt}"
+        );
 
         // 已弃牌玩家不能行动，提示词不能显示一个他无法执行的跟注额。
         let folded = state(&mut engine, &players[2]).unwrap().prompt;
@@ -2697,8 +2715,10 @@ mod tests {
         act(&mut engine, &players[0], "all_in").unwrap();
         let prompt = state(&mut engine, &players[1]).unwrap().prompt;
         assert!(
-            prompt.contains("0: P0 · 筹码 0 · 本轮 100 · 本手 100 · 全下"),
-            "全下座位必须明确标记:\n{prompt}"
+            prompt.contains(
+                "0: P0 · 筹码 0 · 本轮 100 · 本手 100 · 全下 · 最后动作 座位 0 全下加注到 100"
+            ),
+            "全下座位必须明确标记动作:\n{prompt}"
         );
 
         // 出局状态由生命周期维护；这里只验证提示词对 out 分支的渲染。
@@ -4353,6 +4373,33 @@ mod tests {
             action_tool.input_schema["properties"]["action"]["enum"],
             json!(["fold", "check", "call", "raise", "all_in"])
         );
+
+        let join_tool = tools
+            .iter()
+            .find(|spec| spec.name == "texas_holdem_join")
+            .unwrap();
+        let properties = join_tool.input_schema["properties"].as_object().unwrap();
+        let mut keys: Vec<&str> = properties.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "player_count",
+                "player_name",
+                "player_token",
+                "starting_stack_bb"
+            ],
+            "join schema 不能重新暴露旧参数或 seed"
+        );
+        assert_eq!(properties["player_count"]["minimum"], 2);
+        assert_eq!(properties["player_count"]["maximum"], 8);
+        assert_eq!(properties["starting_stack_bb"]["minimum"], 20);
+        assert_eq!(properties["starting_stack_bb"]["maximum"], 100);
+        assert!(properties.get("small_blind").is_none());
+        assert!(properties.get("big_blind").is_none());
+        assert!(properties.get("starting_stack").is_none());
+        assert!(properties.get("hands_limit").is_none());
+        assert!(properties.get("seed").is_none());
     }
 
     #[test]
