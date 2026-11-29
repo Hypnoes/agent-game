@@ -154,7 +154,8 @@ curl -s -X POST http://127.0.0.1:8800/api/v1/games/$SID/actions \
   `all_in` 或跟注。
 - `legal_actions` 列出当前实际可用的动作；它才是可用动作的权威清单。短全下不重开
   加注权时，已经行动过的玩家只能跟注或弃牌。
-- 只剩你能行动（对手都已全下）时没有加注空间，提示词写"只能过牌、跟注或弃牌"：
+- 只剩你能行动（对手都已全下）时没有加注空间，提示词写"没有加注空间"
+  （需要跟注时是"只能跟注或弃牌"，已抹平时是"只能过牌或弃牌"）：
   `max_raise_to > current_bet` 时 `legal_actions` 只有 `fold` 与 `check`/`call`
   （`to_call == 0` 时是 `check`，否则是 `call`）；`max_raise_to <= current_bet`
   时还会给出 `all_in`（恰好跟满时与 `call` 等价，不足时按全下跟注结算）。多出的
