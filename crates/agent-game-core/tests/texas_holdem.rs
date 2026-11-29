@@ -141,7 +141,7 @@ fn a_scripted_hand_settles_through_the_public_api() {
 
     let view = engine.player_view(Some(alice)).unwrap();
     assert_eq!(view.public["last_hand"]["hand_no"], Value::from(1));
-    assert!(!view.prompt.is_empty());
+    assert!(!view.prompt.is_empty(), "不应为空");
 }
 
 fn texas_manager() -> GameManager {

@@ -83,8 +83,8 @@
 | `fold` | 永远合法 | 弃牌，本手不再行动 |
 | `check` | `to_call == 0` | 不下注，保留在手中 |
 | `call` | 任意 | 投入 `min(to_call, stack)`；`to_call == 0` 时等同 `check` |
-| `raise` | `amount` 在 `(current_bet, max_raise_to]` 内，且增量 ≥ `min_raise`；低于最小加注的金额只在恰好全下时合法 | `amount` 表示本轮投入总额（raise-to）：必须大于 `current_bet` 且不超过 `max_raise_to`；普通加注还要求不低于 `min_raise_to` |
-| `all_in` | `stack > 0` | 投入全部筹码，按结果视为跟注或短全下加注 |
+| `raise` | `amount` 在 `(current_bet, max_raise_to]` 内，且增量 ≥ `min_raise`；低于最小加注的金额只在恰好全下时合法；其他未弃牌玩家都已全下时不合法 | `amount` 表示本轮投入总额（raise-to）：必须大于 `current_bet` 且不超过 `max_raise_to`；普通加注还要求不低于 `min_raise_to` |
+| `all_in` | `stack > 0` | 投入全部筹码，按结果视为跟注或短全下加注；其他未弃牌玩家都已全下时只跟注到 `current_bet`，超出跟注额的筹码留在手里 |
 
 加注规则：
 
@@ -93,13 +93,20 @@
 - 短全下：加注到低于 `min_raise_to`，且加注到恰好等于全下额。它不重开加注权，
   已经行动过的玩家只保留跟注或弃牌两个选项。
 - 翻牌后的开注至少等于 `big_blind`，除非它是全下。
-- 筹码不够一次最小加注时没有普通加注：`legal_actions` 只列 `fold`、`call` 与
-  `all_in`，提示词说明"只能全下到 X"。私有视图的 `min_raise_to` 与
-  `max_raise_to` 是候选值，`legal_actions` 才是可用动作的权威清单。
+- 其他玩家还能行动时，筹码不够一次最小加注时没有普通加注：`legal_actions`
+  只列 `fold`、`call` 与 `all_in`，提示词说明"只能全下到 X"。私有视图的
+  `min_raise_to` 与 `max_raise_to` 是候选值，`legal_actions` 才是可用动作的
+  权威清单。
+- 只剩自己还能行动（对手都已全下）时没有下注对象：加注与全下加注都被拒绝，
+  提示词说明"没有加注空间，只能过牌、跟注或弃牌"。`max_raise_to > current_bet`
+  （筹码多于跟注额）时 `legal_actions` 只列 `fold` 与 `check`/`call`
+  （`to_call == 0` 时是 `check`，否则是 `call`）；`max_raise_to <= current_bet`
+  时额外列 `all_in`（恰好跟满时与 `call` 等价，不足时按全下跟注结算）。任何
+  情况下超出跟注额的筹码都留在手里，不进入池子。
 
 下注轮关闭的判据：所有可行动玩家（未弃牌且有筹码）都已行动，且各自的
-`street_bet == current_bet` 或已全下。只剩一名可行动玩家时不再开注，直接发完
-公共牌摊牌。
+`street_bet == current_bet` 或已全下。只剩一名可行动玩家时不再开注：他若还欠
+跟注，就先跟注或弃牌；投入抹平后直接发完公共牌摊牌。
 
 ### 2.4 边池与结算
 
@@ -220,7 +227,7 @@
 | `board` | 这一手已发出的公共牌，0–5 张 |
 | `showdown` | 只在摊牌时存在：未弃牌玩家的底牌与牌型文字，例如"三条 A" |
 | `pots` | 每个池的金额、争夺者与赢家 |
-| `awards` | 实际到账的筹码；无人跟注退回的投入也在其中，因此可能出现已弃牌座位 |
+| `awards` | 实际到账的筹码；无人跟注退回的投入也在其中 |
 | `stacks` | 结算后每名玩家的筹码 |
 
 `reason` 为 `fold` 时省略 `showdown`。公开视图不包含任何未公开底牌。
@@ -310,6 +317,7 @@
 | 16 | 翻牌后最小加注重置为大盲，开注差一个单位即非法 | `the_minimum_raise_resets_to_the_big_blind_on_a_new_street` |
 | 17 | 短全下关闭的加注权在他人完整加注后恢复 | `a_full_raise_reopens_the_betting_after_a_short_all_in` |
 | 18 | 弃牌者总投入高于未弃牌玩家时，死钱层并入下方池且结算守恒 | `dead_money_layers_are_merged_into_the_pot_below`、`dead_money_from_folded_high_contributors_goes_to_the_best_survivor`、`a_dead_layer_above_a_contested_side_pot_joins_the_pot_below` |
+| 19 | 只剩一名可行动玩家时没有加注与全下加注，超出跟注额的全下按跟注结算 | `a_sole_actable_player_cannot_raise_against_an_all_in` |
 
 ## 六、测试计划
 
@@ -344,7 +352,7 @@
 
 1. `texas_holdem` 注册后可被大厅匹配、被 MCP / REST 两条通道创建与操盘。
 2. 二到八人桌都能开局，座位数由 `player_count` 决定。
-3. 规则边界由第五节的十八条不变量覆盖，且每条用例在对应实现被改坏时失败。
+3. 规则边界由第五节的十九条不变量覆盖，且每条用例在对应实现被改坏时失败。
 4. 现有注册表、工具清单与文档中的游戏数量断言同步更新。
 5. `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、
    `cargo nextest run --workspace` 全绿。
@@ -361,7 +369,7 @@
 
 - 建桌参数、盲注轮转、四条街、加注与短全下规则、边池与零头、摊牌 7 选 5、
   超时自动过牌或弃牌、淘汰与两种终局、三种视图与三个 MCP 工具都按第二、三节实现。
-- 第五节的十八条不变量都有具名用例；单元测试内联在 `cards.rs`、`hand.rs`、
+- 第五节的十九条不变量都有具名用例；单元测试内联在 `cards.rs`、`hand.rs`、
   `pot.rs`、`engine.rs`，公开契约与大厅匹配的集成测试在
   `crates/agent-game-core/tests/texas_holdem.rs`。
 
@@ -403,9 +411,9 @@
 13. **变异测试收敛。** 新增四个文件的变异体在 CI 同参（`cargo mutants` +
     `.config/mutants.toml`）下逐一收敛：等价变异体按函数或精确行列定位登记理由，
     不做整段豁免；其余全部由用例捕获。本机按文件与分片复跑结果为 0 存活、0 超时。
-14. **短码加注区间以 `legal_actions` 为准。** 筹码不够一次最小加注时，
-    `legal_actions` 不列 `raise`，提示词的加注区间改写为"只能全下到 X"；私有视图
-    的 `min_raise_to` / `max_raise_to` 只是候选值。
+14. **短码加注区间以 `legal_actions` 为准。** 其他玩家还能行动时，筹码不够一次
+    最小加注时 `legal_actions` 不列 `raise`，提示词的加注区间改写为"只能全下到
+    X"；私有视图的 `min_raise_to` / `max_raise_to` 只是候选值。
 15. **开局只剩一名可行动且无需跟注时直接摊牌。** 其余玩家都从盲注全下、唯一可
     行动者已经跟满带入额时，开局不再要求他行动，直接发完公共牌；需要跟注时保留
     这个动作。
@@ -414,6 +422,12 @@
     `distribute` 对"有池却没有可比的争夺者"显式返回错误，不再静默少分筹码。
 17. **越界参数的报错显示原始输入。** `player_count` / `hands_limit` 先在 `i64`
     上校验再转换，负值或超过 `u32::MAX` 时错误文案里是调用方传入的数字。
+18. **剩下一个人能行动时不再有下注对象。** 对手都已全下时，加注与全下加注都被
+    拒绝，提示词显示"没有加注空间，只能过牌、跟注或弃牌"。`max_raise_to >
+    current_bet` 时 `legal_actions` 只给 `fold` 与 `check`/`call`（`to_call == 0`
+    时是 `check`，否则是 `call`）；`max_raise_to <= current_bet` 时额外给
+    `all_in`（恰好跟满时与 `call` 等价，不足时按全下跟注结算）。`all_in` 超出
+    的部分留在手里。
 
 文档与断言的同步更新：`README.md` 的 crate 描述与"当前游戏"表、`docs/client.md`
 的工具清单与"德州扑克的动作"一节、`core` 与 `domain` 的 `lib.rs` 分层注释、

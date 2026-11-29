@@ -255,7 +255,7 @@ mod tests {
                 eligible: vec![0, 1]
             }]
         );
-        assert!(split.refunds.is_empty());
+        assert!(split.refunds.is_empty(), "应当为空");
 
         let ranks = vec![
             Some(ranks(["As", "Ad", "Kh", "9c", "2s"])),
@@ -417,14 +417,14 @@ mod tests {
     #[test]
     fn a_tie_at_the_top_level_refunds_nothing() {
         let split = split(&[contribution(0, 100, false), contribution(1, 100, false)]);
-        assert!(split.refunds.is_empty());
+        assert!(split.refunds.is_empty(), "应当为空");
     }
 
     #[test]
     fn an_empty_hand_has_no_pots_and_awards_nothing() {
         let split = split(&[]);
-        assert!(split.pots.is_empty());
-        assert!(split.refunds.is_empty());
+        assert!(split.pots.is_empty(), "应当为空");
+        assert!(split.refunds.is_empty(), "应当为空");
         assert_eq!(split.total_pots(), 0);
         assert_eq!(distribute(&[], &[], 0, 2).unwrap(), vec![0, 0]);
     }
@@ -432,15 +432,15 @@ mod tests {
     #[test]
     fn a_single_empty_contribution_produces_nothing() {
         let split = split(&[contribution(0, 0, false)]);
-        assert!(split.pots.is_empty());
-        assert!(split.refunds.is_empty());
+        assert!(split.pots.is_empty(), "应当为空");
+        assert!(split.refunds.is_empty(), "应当为空");
     }
 
     #[test]
     fn zero_contributions_do_not_produce_empty_pots() {
         let split = split(&[contribution(0, 0, false), contribution(1, 0, false)]);
-        assert!(split.pots.is_empty());
-        assert!(split.refunds.is_empty());
+        assert!(split.pots.is_empty(), "应当为空");
+        assert!(split.refunds.is_empty(), "应当为空");
     }
 
     #[test]
@@ -472,7 +472,7 @@ mod tests {
                 eligible: vec![0, 1]
             }]
         );
-        assert!(split.refunds.is_empty());
+        assert!(split.refunds.is_empty(), "应当为空");
         assert_eq!(split.total_pots(), 60, "分池不创造也不丢弃筹码");
         let aces = ranks(["As", "Ad", "Kh", "9c", "2s"]);
         let kings = ranks(["Ks", "Kd", "Qh", "9c", "4s"]);

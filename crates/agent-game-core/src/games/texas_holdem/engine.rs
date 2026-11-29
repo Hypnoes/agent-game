@@ -727,15 +727,16 @@ impl TexasHoldemEngine {
         actions.push(if to_call == 0 { "check" } else { "call" });
         let max_to = self.max_raise_to(index);
         let can_raise = seat.can_raise && max_to > self.current_bet;
-        // 普通加注的目标额至少要达到最小加注；筹码不够一次最小加注时只剩全下
-        // 这一种"加注"，由下面的 `all_in` 表达，不再列出 `raise`。
-        if can_raise && max_to >= self.min_raise_to() {
+        // 只剩一名可行动玩家时没有下注对象：加注与全下加注都不再合法，只能
+        // 跟注（含全下跟注）或弃牌。
+        let has_opponent_to_bet = self.actable_count() >= 2;
+        if can_raise && has_opponent_to_bet && max_to >= self.min_raise_to() {
             actions.push("raise");
         }
         // 全下在"加注权已被短全下关闭"时仍然合法，但只以跟注不足额的形式出现：
         // 那正是 `max_to <= current_bet` 的分支。反过来，筹码够多却被限制加注时，
         // 全下也是一次加注，不能列出。
-        if can_raise || max_to <= self.current_bet {
+        if (can_raise && has_opponent_to_bet) || max_to <= self.current_bet {
             actions.push("all_in");
         }
         actions
@@ -1084,6 +1085,12 @@ impl TexasHoldemEngine {
 
     fn apply_raise(&mut self, index: usize, amount: i64, message: &str) -> Result<(), EngineError> {
         self.check_turn(index)?;
+        // 其他玩家都已全下时，再大的加注也没有人能跟：剩下的只有跟注或弃牌。
+        if self.actable_count() < 2 {
+            return Err(EngineError::invalid(
+                "其他玩家都已全下，不能加注（只能跟注或弃牌）",
+            ));
+        }
         let seat = &self.seats[index];
         if !seat.can_raise {
             return Err(EngineError::invalid(
@@ -1136,11 +1143,17 @@ impl TexasHoldemEngine {
     fn apply_all_in(&mut self, index: usize, message: &str) -> Result<(), EngineError> {
         self.check_turn(index)?;
         let seat = &self.seats[index];
-        let target = seat.street_bet + seat.stack;
+        let max_to = seat.street_bet + seat.stack;
+        // 其他玩家都已全下时，全下最多只能跟注：超出的筹码留在手里，不构成加注。
+        let target = if self.actable_count() < 2 {
+            max_to.min(self.current_bet)
+        } else {
+            max_to
+        };
         if target > self.current_bet {
             return self.apply_raise(index, target, message);
         }
-        let amount = seat.stack;
+        let amount = target - seat.street_bet;
         self.commit(index, amount);
         let all_in = self.seats[index].all_in;
         if let Some(seat) = self.seats.get_mut(index) {
@@ -1681,7 +1694,7 @@ impl TexasHoldemEngine {
         } else if actions.contains(&"all_in") && max_raise_to > self.current_bet {
             format!("只能全下到 {max_raise_to}")
         } else {
-            "没有加注空间，只能跟注或弃牌".to_owned()
+            "没有加注空间，只能过牌、跟注或弃牌".to_owned()
         }
     }
 
@@ -2595,6 +2608,105 @@ mod tests {
     }
 
     #[test]
+    fn an_all_in_call_commits_exactly_the_call_amount() {
+        let mut engine = engine_with(3);
+        let players = join_all(&mut engine, 3);
+        // 摆出"0 号全下到 30、1 号只剩 10 筹码"的局面：1 号的全下只是一次
+        // 跟注，不能因为先把筹码记成 target + street_bet 而凭空多投入。
+        engine.current_bet = 30;
+        engine.seats[0].street_bet = 30;
+        engine.seats[0].stack = 0;
+        engine.seats[0].all_in = true;
+        engine.seats[0].pending = false;
+        engine.seats[1].street_bet = 20;
+        engine.seats[1].stack = 10;
+        engine.seats[1].pending = true;
+        engine.seats[2].street_bet = 30;
+        engine.seats[2].pending = true;
+        engine.current_turn = Some(1);
+        act(&mut engine, &players[1], "all_in").unwrap();
+        assert_eq!(engine.seats()[1].stack(), 0);
+        assert_eq!(engine.seats()[1].street_bet(), 30);
+        assert!(engine.seats()[1].all_in());
+        assert_eq!(engine.current_turn(), Some(2), "2 号还要行动");
+    }
+
+    #[test]
+    fn a_lone_actable_player_with_a_matched_bet_can_only_check_or_fold() {
+        let mut engine = engine_with(2);
+        let players = join_all(&mut engine, 2);
+        // 只剩 0 号还能行动、带入额已经抹平：没有加注对象，只能过牌或弃牌。
+        engine.current_bet = 20;
+        engine.seats[0].street_bet = 20;
+        engine.seats[0].stack = 180;
+        engine.seats[0].pending = true;
+        engine.seats[1].street_bet = 20;
+        engine.seats[1].stack = 0;
+        engine.seats[1].all_in = true;
+        engine.seats[1].pending = false;
+        engine.current_turn = Some(0);
+        assert_eq!(engine.legal_actions(0), vec!["fold", "check"]);
+        let prompt = state(&mut engine, &players[0]).unwrap().prompt;
+        assert!(prompt.contains("没有加注空间"), "{prompt}");
+        assert!(
+            prompt.contains("没有加注空间，只能过牌、跟注或弃牌"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn a_sole_actable_player_cannot_raise_against_an_all_in() {
+        let mut engine = table_engine(2, 1000, 10, 20, 50);
+        let players = join_all_with_script(
+            &mut engine,
+            2,
+            &[("Ks", "Kd"), ("As", "Ad")],
+            &["2c", "7h", "9c", "4d", "3d"],
+        );
+        // 下一手脚本先排队（庄家将从 0 号移到 1 号）。
+        script_next(
+            &mut engine,
+            &[("As", "Ad"), ("Ks", "Kd")],
+            &["2c", "7h", "9c", "4d", "3d"],
+        );
+        // 第一手：0 号弃牌，筹码变成 990 / 1010；第二手已自动开始并下了盲注。
+        act(&mut engine, &players[0], "fold").unwrap();
+        assert_eq!(engine.seats()[0].stack(), 970, "第二手大盲 20");
+        assert_eq!(engine.seats()[1].stack(), 1000, "第二手小盲 10");
+        // 第二手：1 号小盲跟注，0 号大盲全下 990——1 号是唯一还能行动的人。
+        act(&mut engine, &players[1], "call").unwrap();
+        act(&mut engine, &players[0], "all_in").unwrap();
+        assert_eq!(engine.current_turn(), Some(1));
+        assert_eq!(
+            engine.legal_actions(1),
+            vec!["fold", "call"],
+            "对手已全下时只能跟注或弃牌"
+        );
+        let prompt = state(&mut engine, &players[1]).unwrap().prompt;
+        assert!(
+            prompt.contains("没有加注空间"),
+            "提示词不能推荐无人能跟的加注: {prompt}"
+        );
+        let error = raise_to(&mut engine, &players[1], 1010).unwrap_err();
+        assert!(error.to_string().contains("不能加注"), "{error}");
+        // 全下也只按跟注结算：跟到 990，多出的 20 枚筹码留在手里。
+        act(&mut engine, &players[1], "all_in").unwrap();
+        assert_eq!(engine.hands_played(), 2, "双方投入抹平后直接摊牌");
+        let hand = last_hand(&engine);
+        assert_eq!(hand["pots"][0]["amount"], Value::from(1980));
+        assert_eq!(
+            hand["awards"],
+            json!([{"seat": 0, "amount": 1980}]),
+            "超额筹码没有进池，就不该出现退款记录"
+        );
+        assert_eq!(
+            hand["stacks"],
+            json!([1980, 20]),
+            "无人能跟的超额筹码不能进池"
+        );
+    }
+
+    #[test]
     fn the_minimum_raise_is_inclusive() {
         let mut engine = engine_with(2);
         let players = join_all(&mut engine, 2);
@@ -3300,7 +3412,7 @@ mod tests {
         act(&mut engine, &players[2], "call").unwrap();
         assert_eq!(engine.hands_played(), 1);
         assert!(engine.seats()[2].out(), "输光筹码的玩家必须出局");
-        assert!(engine.seats()[2].hole().is_empty());
+        assert!(engine.seats()[2].hole().is_empty(), "应当为空");
         assert_eq!(engine.hand_no(), 2, "下一手已经开始");
         assert_eq!(engine.phase(), "preflop");
         assert_eq!(engine.dealer(), 1, "庄家顺时针移到下一个未出局座位");

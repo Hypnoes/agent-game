@@ -149,10 +149,16 @@ curl -s -X POST http://127.0.0.1:8800/api/v1/games/$SID/actions \
 `raise` / `all_in`。
 
 - `raise` 另需 `amount`，表示本轮投入总额（raise-to），不是增量。私有视图的
-  `min_raise_to` 与 `max_raise_to` 是目标额候选；筹码不够一次最小加注时两者会
-  出现 `max_raise_to < min_raise_to`，此时没有普通加注，只能 `all_in` 或跟注。
+  `min_raise_to` 与 `max_raise_to` 是目标额候选；其他玩家还能行动时，筹码不够
+  一次最小加注会出现 `max_raise_to < min_raise_to`，此时没有普通加注，只能
+  `all_in` 或跟注。
 - `legal_actions` 列出当前实际可用的动作；它才是可用动作的权威清单。短全下不重开
   加注权时，已经行动过的玩家只能跟注或弃牌。
+- 只剩你能行动（对手都已全下）时没有加注空间，提示词写"只能过牌、跟注或弃牌"：
+  `max_raise_to > current_bet` 时 `legal_actions` 只有 `fold` 与 `check`/`call`
+  （`to_call == 0` 时是 `check`，否则是 `call`）；`max_raise_to <= current_bet`
+  时还会给出 `all_in`（恰好跟满时与 `call` 等价，不足时按全下跟注结算）。多出的
+  筹码留在手里，不会进入池子。
 - 一手结束后立刻发下一手；筹码归零的玩家出局，只剩一名有筹码的玩家或完成
   `hands_limit` 手时对局结束。
 - 建桌参数 `player_count`（2-8）、`starting_stack`、`small_blind`、`big_blind`、

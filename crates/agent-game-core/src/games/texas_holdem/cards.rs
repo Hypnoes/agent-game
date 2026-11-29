@@ -285,7 +285,7 @@ mod tests {
     fn a_full_deck_has_52_distinct_cards() {
         let deck = Deck::full();
         assert_eq!(deck.len(), 52);
-        assert!(!deck.is_empty());
+        assert!(!deck.is_empty(), "不应为空");
         let mut cards = deck.remaining();
         cards.sort_by_key(|card| (card.suit(), card.rank()));
         cards.dedup();
@@ -313,7 +313,7 @@ mod tests {
         assert_eq!(deck.remaining(), vec![second, third]);
         assert_eq!(deck.draw_n(2), vec![second, third]);
         assert_eq!(deck.draw(), None);
-        assert!(deck.is_empty());
+        assert!(deck.is_empty(), "应当为空");
     }
 
     #[test]
