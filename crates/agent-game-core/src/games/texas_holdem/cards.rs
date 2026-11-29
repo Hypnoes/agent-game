@@ -1,19 +1,23 @@
 //! 牌面与牌堆。
 //!
-//! 牌的文本形式是**解析与输出的唯一约定**：`rank symbol + suit symbol`，例如
-//! `As`（黑桃 A）、`Td`（方块 10）、`7h`（红桃 7）。解析接受小写花色、`T` 或
-//! `10` 两种十点写法；输出永远是规范形式，因此"同一张牌"在 JSON、提示词与测试
-//! 断言里是同一个字符串。
+//! 牌的**对外显示形式**是 Unicode 扑克牌字符：黑桃 `U+1F0A1..U+1F0AE`、
+//! 红桃 `U+1F0B1..U+1F0BE`、方块 `U+1F0C1..U+1F0CE`、梅花
+//! `U+1F0D1..U+1F0DE`。解析仍接受旧的 ASCII 形式（`As` / `Td` / `10h`）
+//! 作为输入别名，供脚本化牌序与旧调用方使用；输出、JSON 与提示词只使用
+//! Unicode 字符。
 //!
 //! 牌堆的顺序只有一种约定：`draw` 从**末尾**取牌，[`Deck::from_draw_order`]
 //! 因此把入参解释成"第一张抽出的牌排在最前"。引擎的脚本化牌序依赖这条约定。
 //!
-//! 洗牌不依赖具体随机源：[`Deck::shuffle`] 接受一个返回 `[0, bound)` 的闭包，
-//! 生产路径传 `rand`，测试传确定序列。这样 `cards.rs` 的用例不碰全局随机状态。
+//! 洗牌不依赖具体随机源：[`Deck::shuffle`] 接受一个返回 `[0, bound)` 的闭包；
+//! [`Deck::shuffled_with_seed`] 用 `ChaCha8` 把种子变成确定的洗牌序列，因此
+//! 同一局种子可以复现同一手牌。
 
 use std::fmt;
 
 use rand::RngExt as _;
+use rand::SeedableRng as _;
+use rand_chacha::ChaCha8Rng;
 
 /// 花色。
 ///
@@ -53,7 +57,23 @@ impl Suit {
             _ => None,
         }
     }
+
+    /// 这个花色在 Unicode 扑克牌区段里的基址（A 的前一个码位）。
+    #[must_use]
+    fn unicode_base(self) -> u32 {
+        match self {
+            Self::Spades => 0x1F0A0,
+            Self::Hearts => 0x1F0B0,
+            Self::Diamonds => 0x1F0C0,
+            Self::Clubs => 0x1F0D0,
+        }
+    }
 }
+
+/// Unicode 扑克牌区段的起点：`U+1F0A0`（牌背）。
+pub const UNICODE_FIRST: u32 = 0x1F0A0;
+/// Unicode 扑克牌区段的终点（Joker 等扩展字符之后）。
+pub const UNICODE_LAST: u32 = 0x1F0F5;
 
 /// 一张牌：点数 2-14（11 = J，12 = Q，13 = K，14 = A）加花色。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -92,12 +112,19 @@ impl Card {
 
     /// 解析文本形式。
     ///
-    /// 先去掉首尾空白，剩余字符必须恰好是点数加花色；多余的字符一律拒绝，
+    /// 接受两种输入：
+    /// - Unicode 扑克牌字符，例如 `🂡`（黑桃 A）；
+    /// - 旧 ASCII 形式，例如 `As` / `Td` / `10h`。
+    ///
+    /// 先去掉首尾空白，剩余字符必须恰好是一张牌；多余的字符一律拒绝，
     /// 因此 `"10dd"` 与 `"Asd"` 都不会被当成合法牌。
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
         let chars: Vec<char> = text.chars().collect();
+        if let [glyph] = chars.as_slice() {
+            return Self::from_glyph(*glyph);
+        }
         let (rank, suit) = match chars.as_slice() {
             [rank_char, suit_char] => (rank_from_char(*rank_char)?, *suit_char),
             ['1', '0', suit_char] => (10, *suit_char),
@@ -106,16 +133,57 @@ impl Card {
         Self::new(rank, Suit::from_symbol(suit)?)
     }
 
+    /// 由 Unicode 扑克牌字符解析。
+    ///
+    /// 只接受 52 张标准牌；牌背、Joker 与区段外的字符返回 `None`。
+    #[must_use]
+    pub fn from_glyph(glyph: char) -> Option<Self> {
+        let codepoint = u32::from(glyph);
+        let suit = match codepoint {
+            0x1F0A1..=0x1F0AE => Suit::Spades,
+            0x1F0B1..=0x1F0BE => Suit::Hearts,
+            0x1F0C1..=0x1F0CE => Suit::Diamonds,
+            0x1F0D1..=0x1F0DE => Suit::Clubs,
+            _ => return None,
+        };
+        let offset = codepoint - suit.unicode_base();
+        // Unicode 的块内顺序是 A,2,...,10,J,Knight,Q,K；引擎没有 Knight，
+        // 因此 12 号槽位（Knight）不是一张可玩的牌。
+        let rank = match offset {
+            1 => 14,
+            2..=11 => u8::try_from(offset).ok()?,
+            12 => return None,
+            13 => 12,
+            14 => 13,
+            _ => return None,
+        };
+        Self::new(rank, suit)
+    }
+
+    /// 规范化显示：Unicode 扑克牌字符。
+    #[must_use]
+    pub fn glyph(self) -> char {
+        let offset = match self.rank {
+            14 => 1,
+            12 => 13,
+            13 => 14,
+            rank => u32::from(rank),
+        };
+        char::from_u32(self.suit.unicode_base() + offset).unwrap_or('\u{1F0A0}')
+    }
+
     /// 规范文本形式，与 [`Card::parse`] 互逆。
+    ///
+    /// 输出是 Unicode 字符；ASCII 只是输入别名。
     #[must_use]
     pub fn code(self) -> String {
-        format!("{}{}", rank_text(self.rank), self.suit.symbol())
+        self.glyph().to_string()
     }
 }
 
 impl fmt::Display for Card {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.code())
+        write!(formatter, "{}", self.glyph())
     }
 }
 
@@ -231,6 +299,15 @@ impl Deck {
     #[must_use]
     pub fn shuffled() -> Self {
         let mut rng = rand::rng();
+        Self::shuffled_with_seed(rng.random::<u64>())
+    }
+
+    /// 用给定种子洗好一副牌。
+    ///
+    /// 同一个种子、同一种子算法必然得到同一顺序，因此对局种子可以复现整手牌。
+    #[must_use]
+    pub fn shuffled_with_seed(seed: u64) -> Self {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let mut deck = Self::full();
         deck.shuffle(|bound| rng.random_range(0..bound));
         deck
@@ -240,6 +317,7 @@ impl Deck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn every_card_round_trips_through_its_code() {
@@ -259,7 +337,70 @@ mod tests {
         let ten_of_hearts = Card::new(10, Suit::Hearts).unwrap();
         assert_eq!(Card::parse("Th"), Some(ten_of_hearts));
         assert_eq!(Card::parse("10h"), Some(ten_of_hearts));
-        assert_eq!(ten_of_hearts.code(), "Th");
+        assert_eq!(Card::parse("\u{1F0BA}"), Some(ten_of_hearts));
+        assert_eq!(ten_of_hearts.glyph(), '\u{1F0BA}');
+    }
+
+    #[test]
+    fn code_and_display_emit_unicode_glyphs() {
+        assert_eq!(
+            Card::parse("As").unwrap().code(),
+            "\u{1F0A1}",
+            "code() 必须输出 Unicode，而不是 ASCII"
+        );
+        assert_eq!(
+            format!("{}", Card::parse("Td").unwrap()),
+            "\u{1F0CA}",
+            "Display 必须输出 Unicode"
+        );
+        assert_eq!(Card::parse("Qh").unwrap().code(), "\u{1F0BD}");
+        assert_eq!(Card::parse("Kc").unwrap().code(), "\u{1F0DE}");
+        assert!(!Card::parse("As").unwrap().code().contains('A'));
+    }
+
+    #[test]
+    fn unicode_glyphs_cover_the_standard_fifty_two_cards() {
+        let mut seen = HashSet::new();
+        for suit in Suit::ALL {
+            for rank in Card::MIN_RANK..=Card::MAX_RANK {
+                let card = Card::new(rank, suit).unwrap();
+                let codepoint = u32::from(card.glyph());
+                assert!(
+                    (UNICODE_FIRST..=UNICODE_LAST).contains(&codepoint),
+                    "{card:?} 的码位 {codepoint:#X} 不在扑克牌区段内"
+                );
+                assert!(seen.insert(card.glyph()), "牌面字符不能重复");
+                assert_eq!(Card::from_glyph(card.glyph()), Some(card));
+            }
+        }
+        assert_eq!(seen.len(), 52);
+        // 牌背与 Joker 不是一张可玩的牌
+        assert_eq!(Card::from_glyph('\u{1F0A0}'), None);
+        assert_eq!(Card::from_glyph('\u{1F0CF}'), None);
+        assert_eq!(Card::from_glyph('A'), None);
+    }
+
+    #[test]
+    fn glyphs_map_to_the_documented_suits_and_ranks() {
+        assert_eq!(
+            Card::parse("\u{1F0A1}"),
+            Some(Card::new(14, Suit::Spades).unwrap())
+        );
+        assert_eq!(
+            Card::parse("\u{1F0B2}"),
+            Some(Card::new(2, Suit::Hearts).unwrap())
+        );
+        assert_eq!(
+            Card::parse("\u{1F0CD}"),
+            Some(Card::new(12, Suit::Diamonds).unwrap())
+        );
+        assert_eq!(
+            Card::parse("\u{1F0DE}"),
+            Some(Card::new(13, Suit::Clubs).unwrap())
+        );
+        // Knight 槽位不是标准扑克牌
+        assert_eq!(Card::parse("\u{1F0AC}"), None);
+        assert_eq!(Card::parse("\u{1F0BF}"), None);
     }
 
     #[test]
@@ -349,5 +490,19 @@ mod tests {
         // 返回等于 bound 的值：取模后落在范围内，不 panic。
         deck.shuffle(|bound| bound);
         assert_eq!(deck.len(), 52);
+    }
+
+    #[test]
+    fn the_same_seed_reproduces_the_same_order() {
+        let first = Deck::shuffled_with_seed(20_261_129);
+        let second = Deck::shuffled_with_seed(20_261_129);
+        assert_eq!(first.remaining(), second.remaining());
+    }
+
+    #[test]
+    fn different_seeds_produce_different_orders() {
+        let first = Deck::shuffled_with_seed(1);
+        let second = Deck::shuffled_with_seed(2);
+        assert_ne!(first.remaining(), second.remaining());
     }
 }

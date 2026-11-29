@@ -64,6 +64,11 @@ pub struct GameMeta {
     pub tools: Vec<ToolSpec>,
     /// 构造函数。参数来自创建请求，配置来自服务端。
     pub factory: Arc<dyn Fn(&CreateParams, &Config) -> Result<BoxedEngine, String> + Send + Sync>,
+    /// 建桌参数校验器。大厅在**匹配或新建之前**运行它，保证非法参数不会被
+    /// “并进已有等待桌”的快捷路径绕过。
+    pub validate_create: Option<fn(&CreateParams) -> Result<(), String>>,
+    /// 管理/诊断建桌参数校验器。与普通校验器的区别是允许显式 `seed`。
+    pub validate_create_admin: Option<fn(&CreateParams) -> Result<(), String>>,
 }
 
 impl std::fmt::Debug for GameMeta {
@@ -73,6 +78,8 @@ impl std::fmt::Debug for GameMeta {
             .field("display_name", &self.display_name)
             .field("player_mode", &self.player_mode)
             .field("tools", &self.tools.len())
+            .field("has_validator", &self.validate_create.is_some())
+            .field("has_admin_validator", &self.validate_create_admin.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -89,7 +96,29 @@ impl GameMeta {
             player_mode,
             tools: Vec::new(),
             factory: Arc::new(factory),
+            validate_create: None,
+            validate_create_admin: None,
         }
+    }
+
+    /// 声明建桌参数校验器，在大厅匹配之前运行。
+    ///
+    /// 校验失败时 `GameManager::create` 直接返回错误，不会复用等待桌，也不会
+    /// 新建对局。所有会拒绝请求的规则都应放在这里，而不是只放在构造函数里。
+    #[must_use]
+    pub fn with_validator(mut self, validate: fn(&CreateParams) -> Result<(), String>) -> Self {
+        self.validate_create = Some(validate);
+        self
+    }
+
+    /// 声明管理/诊断建桌校验器；它允许显式 `seed`，其余规则与普通校验器一致。
+    #[must_use]
+    pub fn with_admin_validator(
+        mut self,
+        validate: fn(&CreateParams) -> Result<(), String>,
+    ) -> Self {
+        self.validate_create_admin = Some(validate);
+        self
     }
 
     /// 显式指定展示名。

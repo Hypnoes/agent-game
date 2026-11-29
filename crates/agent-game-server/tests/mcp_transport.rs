@@ -618,6 +618,191 @@ async fn the_admin_websocket_rejects_missing_and_wrong_tokens() {
 // ═══════════════════════════════════════════
 
 #[tokio::test]
+async fn a_conflicting_stack_bb_opens_a_new_table_over_mcp() {
+    // 第一人定桌后，后来者传了不同的 starting_stack_bb 必须另开一桌；
+    // 连接缓存不能把这次 join 拉回旧桌。
+    let server = Server::start().await;
+    let session = server.handshake().await;
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"player_name": "Alice", "player_count": 2, "starting_stack_bb": 20}),
+        )
+        .await;
+    assert!(!error, "{text}");
+    assert_eq!(server.state.manager.len(), 1);
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"player_name": "Bob", "starting_stack_bb": 100}),
+        )
+        .await;
+    assert!(!error, "{text}");
+    assert_eq!(
+        server.state.manager.len(),
+        2,
+        "starting_stack_bb 冲突必须另开一桌，而不是被连接缓存拉回旧桌"
+    );
+}
+
+#[tokio::test]
+async fn join_validation_runs_even_with_token_or_session_id() {
+    let server = Server::start().await;
+    let session = server.handshake().await;
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"player_name": "Alice", "player_count": 2}),
+        )
+        .await;
+    assert!(!error, "{text}");
+    let token = extract_token(&text).expect("提示词里应有 token");
+    let session_id = server
+        .state
+        .manager
+        .session_ids()
+        .into_iter()
+        .next()
+        .expect("应有一张等待桌");
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"player_name": "Alice", "player_token": token, "small_blind": 10}),
+        )
+        .await;
+    assert!(error, "带有效 token 也不能绕过旧参数校验: {text}");
+    assert!(text.contains("small_blind"), "{text}");
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({
+                "player_name": "Alice",
+                "player_token": token,
+                "session_id": session_id,
+                "starting_stack_bb": 19,
+            }),
+        )
+        .await;
+    assert!(error, "显式 session_id 也不能绕过范围校验: {text}");
+    assert!(text.contains("starting_stack_bb"), "{text}");
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"player_name": "Alice", "player_token": token, "seed": 1}),
+        )
+        .await;
+    assert!(error, "带有效 token 也不能指定 seed: {text}");
+    assert!(text.contains("seed"), "{text}");
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({
+                "player_name": "Alice",
+                "player_token": token,
+                "starting_stack_bb": 20,
+            }),
+        )
+        .await;
+    assert!(error, "带有效 token 也不能忽略与目标桌冲突的参数: {text}");
+    assert!(text.contains("另开一桌"), "{text}");
+    assert_eq!(server.state.manager.len(), 1, "非法 join 不能建局或入座");
+}
+
+#[tokio::test]
+async fn a_finished_liars_dice_cache_does_not_block_a_new_join() {
+    use std::time::Instant;
+
+    let server = Server::start().await;
+    let session = server.handshake().await;
+
+    let (error, text) = server
+        .call(
+            &session,
+            "liars_dice_join",
+            json!({"player_name": "Alice", "player_count": 2, "dice_per_player": 1}),
+        )
+        .await;
+    assert!(!error, "{text}");
+    let (error, text) = server
+        .call(
+            &session,
+            "liars_dice_join",
+            json!({"player_name": "Bob", "player_count": 2, "dice_per_player": 1}),
+        )
+        .await;
+    assert!(!error, "{text}");
+
+    let id = server
+        .state
+        .manager
+        .session_ids()
+        .into_iter()
+        .next()
+        .expect("应有一局");
+    {
+        let finished = server.state.manager.get(&id).expect("对局应存在");
+        let mut engine = finished.engine.lock().await;
+        let _ = engine
+            .check_timeout(Instant::now() + Duration::from_secs(300))
+            .unwrap();
+        assert!(engine.is_finished(), "超时后应结束一局 1 颗骰子的对局");
+    }
+
+    let (error, text) = server
+        .call(
+            &session,
+            "liars_dice_join",
+            json!({"player_name": "Charlie"}),
+        )
+        .await;
+    assert!(
+        !error,
+        "已结束对局的连接缓存必须被丢弃，而不是让新玩家报“对局已开始”: {text}"
+    );
+    assert_eq!(server.state.manager.len(), 2, "应新建一张等待桌");
+}
+
+#[tokio::test]
+async fn removed_table_parameters_are_rejected_over_mcp() {
+    let server = Server::start().await;
+    let session = server.handshake().await;
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"player_name": "Alice", "player_count": 2}),
+        )
+        .await;
+    assert!(!error, "{text}");
+    assert_eq!(server.state.manager.len(), 1);
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"player_name": "Bob", "small_blind": 10}),
+        )
+        .await;
+    assert!(error, "旧参数必须被拒绝: {text}");
+    assert!(text.contains("small_blind"), "{text}");
+    assert!(text.contains("不再是建桌参数"), "{text}");
+    assert_eq!(server.state.manager.len(), 1, "非法请求不能新建对局");
+}
+
+#[tokio::test]
 async fn a_texas_holdem_table_can_be_played_through_mcp() {
     // `texas_holdem_action` 的工具名后缀是 "action"，真正的动词在参数里。
     // 这条用例走真实的 MCP 调用链，证明引擎接受这种形状。

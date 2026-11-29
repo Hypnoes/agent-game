@@ -94,14 +94,25 @@ pub fn list_tools(State(state): State<AppState>) -> Json<Value> {
 pub async fn create_game(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let params = parse_object(&body)?;
-    let session = state
-        .manager
-        .create(&id, CreateParams::new(params), Instant::now())
-        .await
-        .map_err(ApiError::invalid)?;
+    let admin = headers
+        .get("x-admin-token")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .is_some_and(|token| state.token_matches(token));
+    let params = CreateParams::new(params);
+    let session = if admin {
+        state
+            .manager
+            .create_admin(&id, params, Instant::now())
+            .await
+    } else {
+        state.manager.create(&id, params, Instant::now()).await
+    }
+    .map_err(ApiError::invalid)?;
 
     Ok(Json(json!({
         "session_id": session.id,
@@ -180,6 +191,27 @@ pub async fn act(
     // 让调用方看到一个逻辑上已经错乱的棋盘。
     if session.is_poisoned() {
         return Err(ApiError::poisoned());
+    }
+
+    // REST 的 join 与 MCP 的 join 共用注册表校验器：旧参数、越界值或显式 seed
+    // 不能因为直接落到已存在的 session 上就被静默接受。
+    if action == "join" {
+        let mut setup = params.clone();
+        setup.remove("player_name");
+        setup.remove("player_token");
+        let setup = CreateParams::new(setup);
+        if let Some(meta) = state.manager.registry().get(session.game_type)
+            && let Some(validate) = meta.validate_create
+        {
+            validate(&setup).map_err(ApiError::invalid)?;
+        }
+        let conflict = {
+            let engine = session.engine.lock().await;
+            engine.setup_conflict(&setup)
+        };
+        if let Some(message) = conflict {
+            return Err(ApiError::invalid(message));
+        }
     }
 
     if action == "state" {

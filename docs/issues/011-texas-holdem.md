@@ -4,7 +4,7 @@
 |---|---|
 | 来源 | 用户需求：设计德州（2-8 人）游戏并加入 agent-game |
 | GitHub Issue | [#24](https://github.com/Hypnoes/agent-game/issues/24) |
-| 状态 | 实施中 |
+| 状态 | 已合并 |
 
 ---
 
@@ -36,15 +36,20 @@
 
 | 键 | 默认值 | 约束 | 说明 |
 |---|---|---|---|
-| `player_count` | 2 | 2-8 | 满员自动开局 |
-| `starting_stack` | 1000 | ≥ `big_blind`，≤ 一万亿 | 每名玩家的初始筹码 |
-| `small_blind` | 10 | ≥ 1 | 小盲 |
-| `big_blind` | 20 | > `small_blind` | 大盲，同时是翻牌后最小下注额 |
-| `hands_limit` | 50 | ≥ 1 | 完成该手数后按筹码判胜 |
+| `player_count` | 2 | 2-8 | 满员自动开局；第一人定桌 |
+| `starting_stack_bb` | 100 | 20-100 | 每名玩家的初始筹码，按大盲倍数计；实际筹码 = 该值 × 2 |
 
-参数解析失败（类型错误、越界、彼此矛盾）时构造函数返回错误文本，由框架翻译成
-客户端错误。同桌玩家传入冲突的值（同键不同值）时大厅会把请求分到不同的桌子；
-省略的键不参与匹配，玩家会并进已有的等待桌。
+盲注固定为小盲 1、大盲 2，筹码面额为 1/5/25，手数上限固定为 50。旧的
+`starting_stack` / `small_blind` / `big_blind` / `hands_limit` 作为建桌参数会被
+拒绝并给出迁移提示。`seed` 由服务端随机生成，普通建桌不接受客户端指定；
+带 `X-Admin-Token` 的建桌请求可以传 `seed` 创建可复现对局，此时总是新建一局；
+`admin_view` 以十进制字符串暴露本局 seed，供审查与复现。显式指定 `session_id`
+的 `join` 若携带与目标桌冲突的 `player_count` / `starting_stack_bb`，返回错误而
+不是静默忽略。
+
+参数解析失败（类型错误、超出各自范围）时构造函数返回错误文本，由框架翻译成
+客户端错误。第一人的建桌参数会物化进匹配配置：后来者不传参数可加入；传了不同的
+`player_count` 或 `starting_stack_bb` 时另开一桌。
 
 ### 2.2 手牌流程
 
@@ -157,23 +162,24 @@
   "hand_no": 1,
   "hands_played": 0,
   "dealer": 0,
-  "table": {"seats": 2, "starting_stack": 1000, "small_blind": 10,
-            "big_blind": 20, "hands_limit": 50},
+  "table": {"seats": 2, "starting_stack": 200, "starting_stack_bb": 100,
+            "small_blind": 1, "big_blind": 2,
+            "chip_denominations": [1, 5, 25], "hands_limit": 50},
   "board": [],
-  "pot": 30,
-  "pots": [{"amount": 20, "eligible": [0, 1]}, {"amount": 10, "eligible": [1]}],
-  "current_bet": 20,
-  "min_raise_to": 40,
+  "pot": 3,
+  "pots": [{"amount": 2, "eligible": [0, 1]}, {"amount": 1, "eligible": [1]}],
+  "current_bet": 2,
+  "min_raise_to": 4,
   "current_turn": 0,
   "players": [
-    {"seat": 0, "name": "A", "stack": 990, "street_bet": 10, "total_bet": 10,
-     "folded": false, "all_in": false, "out": false},
-    {"seat": 1, "name": "B", "stack": 980, "street_bet": 20, "total_bet": 20,
-     "folded": false, "all_in": false, "out": false}
+    {"seat": 0, "name": "A", "stack": 199, "street_bet": 1, "total_bet": 1,
+     "folded": false, "all_in": false, "out": false, "last_action": "座位 0 小盲 1"},
+    {"seat": 1, "name": "B", "stack": 198, "street_bet": 2, "total_bet": 2,
+     "folded": false, "all_in": false, "out": false, "last_action": "座位 1 大盲 2"}
   ],
   "action_log": [
-    {"type": "blind", "seat": 0, "amount": 10, "label": "小盲 10"},
-    {"type": "blind", "seat": 1, "amount": 20, "label": "大盲 20"}
+    {"type": "blind", "seat": 0, "amount": 1, "label": "座位 0 小盲 1"},
+    {"type": "blind", "seat": 1, "amount": 2, "label": "座位 1 大盲 2"}
   ],
   "last_hand": null,
   "winner": null
@@ -188,36 +194,36 @@
 | `hand_no` | 当前手序号，从 1 开始；等待阶段是 0 |
 | `hands_played` | 已完成的手数；一手结算后加一 |
 | `dealer` | 庄家座位号；等待阶段是 `null` |
-| `table` | 建桌参数：座位数、初始筹码、盲注、手数上限 |
+| `table` | 建桌参数与规则：`seats`、`starting_stack`、`starting_stack_bb`、`small_blind`、`big_blind`、`chip_denominations`、`hands_limit` |
 | `board` | 已公开的公共牌，最多 5 张 |
 | `pot` | 本手全部投入之和（不含已结算到筹码的金额） |
 | `pots` | 当前投入分层出的池子结构；只剩弃牌者投入的死钱层已并入下方池 |
 | `current_bet` | 本轮最高下注额 |
 | `min_raise_to` | 下一次合法加注的最小总额 |
 | `current_turn` | 待行动座位号；无人待行动时是 `null` |
-| `players` | 每个座位的公开状态：筹码、本轮投入、本手投入、弃牌/全下/出局标记 |
+| `players` | 每个座位的公开状态：筹码、本轮投入、本手投入、弃牌/全下/出局标记、最后一次动作 |
 | `action_log` | 本手动作记录，新一手开始时清空 |
 | `last_hand` | 上一手结算详情；开局前与第一手进行中为 `null`，之后进行中的一手仍显示上一手结果 |
 | `winner` | 终局胜者座位号；未结束或无唯一胜者时为 `null` |
 
-`last_hand` 的形态（示例是第一手：两人开始时筹码 1000 / 1000，各投入 100，
-0 号收下 200 的池，所以结算后是 1100 / 900）：
+`last_hand` 的形态（示例是第一手：两人开始时筹码 200 / 200，各投入 2，
+0 号收下 4 的池，所以结算后是 202 / 198）：
 
 ```json
 {
   "hand_no": 1,
   "dealer": 0,
   "reason": "showdown",
-  "board": ["As", "Kd", "7h", "2c", "9s"],
+  "board": ["🂡", "🃎", "🂷", "🃒", "🂩"],
   "showdown": [
-    {"seat": 0, "hole": ["Ah", "Ad"], "hand": "三条 A"},
-    {"seat": 1, "hole": ["Ks", "Qd"], "hand": "一对 K"}
+    {"seat": 0, "hole": ["🂱", "🃁"], "hand": "三条 A"},
+    {"seat": 1, "hole": ["🂮", "🃍"], "hand": "一对 K"}
   ],
   "pots": [
-    {"amount": 200, "winners": [0], "eligible": [0, 1]}
+    {"amount": 4, "winners": [0], "eligible": [0, 1]}
   ],
-  "awards": [{"seat": 0, "amount": 200}],
-  "stacks": [1100, 900]
+  "awards": [{"seat": 0, "amount": 4}],
+  "stacks": [202, 198]
 }
 ```
 
@@ -241,11 +247,14 @@
 ```json
 {
   "your_index": 0,
-  "your_hole_cards": ["Ah", "Ad"],
-  "your_stack": 990,
-  "to_call": 10,
-  "min_raise_to": 40,
-  "max_raise_to": 1000,
+  "your_hole_cards": ["🂱", "🃁"],
+  "your_stack": 199,
+  "your_street_bet": 1,
+  "your_total_bet": 1,
+  "your_last_action": "座位 0 小盲 1",
+  "to_call": 1,
+  "min_raise_to": 4,
+  "max_raise_to": 200,
   "legal_actions": ["fold", "call", "raise", "all_in"],
   "is_your_turn": true,
   "phase": "preflop"
@@ -264,15 +273,16 @@
 |---|---|
 | `hole_cards` | 每个座位的底牌（等待或未发牌时是空数组） |
 | `deck` | 未发出的牌 |
+| `seed` | 本局会话种子；配合 `hand_no` 可复现每一手牌 |
 
-`sensitive_keys = ["hole_cards", "deck"]`。公开视图由 `public_view` 构造，生产路径
+`sensitive_keys = ["hole_cards", "deck", "seed"]`。公开视图由 `public_view` 构造，生产路径
 不存在"按名字删键"的步骤。
 
 ### 3.4 工具表
 
 | 工具 | 必填参数 | 说明 |
 |---|---|---|
-| `texas_holdem_join` | `player_name` | 入座或重连；可带建桌参数 |
+| `texas_holdem_join` | `player_name` | 入座或重连；第一人可带 `player_count` 与 `starting_stack_bb` 定桌 |
 | `texas_holdem_state` | `player_index`、`player_token` | 阻塞等待到轮到自己或结束 |
 | `texas_holdem_action` | `player_index`、`player_token`、`action` | `action` 取 `fold` / `check` / `call` / `raise` / `all_in`；`raise` 另需 `amount` |
 
@@ -284,7 +294,7 @@
 
 | 文件 | 职责 |
 |---|---|
-| `cards.rs` | 花色、牌面、整副牌与发牌顺序；牌面文本形式（`As`、`Td`） |
+| `cards.rs` | 花色、牌面、整副牌与发牌顺序；Unicode 牌面显示与 ASCII 输入别名 |
 | `hand.rs` | 5 张牌评级与 7 张牌取最优 5 张；可比较的 `HandRank` |
 | `pot.rs` | 由投入构建边池；按牌型分配池额与零头 |
 | `engine.rs` | 状态机、下注轮、超时、视图、提示词与工具声明 |
@@ -327,9 +337,10 @@
 |---|---|---|
 | 单元 | `hand.rs` 测试模块 | 九种牌型、A-5 轮子顺子、7 选 5、同型比较、踢脚 |
 | 单元 | `pot.rs` 测试模块 | 单池、分层边池、弃牌者投入、并列均分、零头、空池 |
-| 单元 | `cards.rs` 测试模块 | 解析、格式化、整副牌唯一性、发牌顺序 |
-| 单元 | `engine.rs` 测试模块 | 建桌参数（含筹码上界）、2-8 人开局矩阵、入座/重连/满员开局、盲注、行动顺序、加注边界、轮次关闭、烧牌与逐街公共牌、边池与退款、多手局、筹码守恒、超时、淘汰、终局、隐私 |
-| 集成 | `crates/agent-game-core/tests/texas_holdem.rs` | 注册契约、公开 API 驱动的两人摊牌与隐私、大厅匹配与 token 复用、终局不被匹配复用 |
+| 单元 | `cards.rs` 测试模块 | 解析、Unicode 牌面映射、格式化、整副牌唯一性、发牌顺序、同种子洗牌复现 |
+| 单元 | `engine.rs` 测试模块 | 建桌参数（`player_count` 2-8、`starting_stack_bb` 20-100）、固定盲注 1/2、2-8 人开局矩阵、入座/重连/满员开局、行动顺序、加注边界、轮次关闭、烧牌与逐街公共牌、边池与退款、多手局、筹码守恒、超时、淘汰、终局、隐私、seed 复现、Unicode 输出、提示词桌面信息 |
+| 集成 | `crates/agent-game-core/tests/texas_holdem.rs` | 注册契约、公开 API 驱动的两人摊牌与隐私、大厅匹配与 token 复用、默认参数物化、冲突参数另开一桌、旧参数经大厅被拒绝、终局不被匹配复用 |
+| 集成 | `crates/agent-game-server/tests/mcp_transport.rs` | MCP 下的冲突参数另开一桌、旧参数被拒绝、德州动作链 |
 | 集成 | `crates/agent-game-server/tests/invariants.rs` | 注册表遍历：秘密边界、工具表非空与前缀 |
 | 集成 | 现有服务器契约测试 | `/health`、工具清单、MCP `list_tools` 的游戏与工具数量 |
 
@@ -393,9 +404,9 @@
    是 `null`，由公开视图的筹码表给出排名。
 6. **提示词的 `OnceLock` 是第三份。** `startup.rs` 里清理提示词目录的测试助手从
    两份扩到三份，否则德州扑克那份会带着上一个用例的临时目录进入后续用例。
-7. **建桌参数有筹码上界。** `min_raise_to`、`max_raise_to` 与池额求和都是 `i64`
-   加法，八人桌的投入之和是 `8 × starting_stack`；`starting_stack` 上限取一万亿，
-   超界参数在构造时返回错误文本，而不是在 `join` 或渲染视图时溢出。
+7. **建桌参数有筹码上界。** `starting_stack_bb` 限制在 20-100，实际筹码为
+   `starting_stack_bb × 2`（40-200）；`min_raise_to`、`max_raise_to` 与池额求和都是
+   `i64` 加法，八人桌的投入之和最多 `8 × 200`，不会溢出。
 8. **短码大盲不降低带入额。** 翻牌前的 `current_bet` 恒为大盲；大盲只能全下不足额
    时，其他玩家仍按完整大盲跟注。多出的部分按 2.4 的退款规则处理：只有一人越过
    全下额时退还给他，两人以上跟到同一额时进入边池。
@@ -422,8 +433,8 @@
 16. **结算处理死钱层。** 弃牌者的总投入可以高于所有未弃牌玩家（多街累计投入或
     免费过牌时弃牌）；这种没有争夺者的层并入下方最近的池，由该池赢家获得。
     `distribute` 对"有池却没有可比的争夺者"显式返回错误，不再静默少分筹码。
-17. **越界参数的报错显示原始输入。** `player_count` / `hands_limit` 先在 `i64`
-    上校验再转换，负值或超过 `u32::MAX` 时错误文案里是调用方传入的数字。
+17. **越界参数的报错显示原始输入。** `player_count` / `starting_stack_bb` 先在
+    `i64` 上校验再转换，负值或越界时错误文案里是调用方传入的数字。
 18. **剩下一个人能行动时不再有下注对象。** 对手都已全下时，加注与全下加注都被
     拒绝，提示词显示"没有加注空间"（需要跟注时写"只能跟注或弃牌"，已抹平时写
     "只能过牌或弃牌"）。`max_raise_to > current_bet` 时 `legal_actions` 只给
@@ -436,3 +447,14 @@
 `state.rs` 的注册表测试、`invariants.rs` 的工具计数、`startup.rs` 的注册表与提示词
 重载断言、`http_contract.rs` 与 `glue.rs` 的游戏与工具数量、`mcp_transport.rs` 的
 工具清单、`api_paths.rs` 的新模块导入探针。
+
+## 十、后续调整（#26）
+
+- 桌面参数收敛为 `player_count`（2-8）与 `starting_stack_bb`（20-100）；盲注固定
+  1/2，筹码面额固定 1/5/25，`hands_limit` 固定 50。第一人的建桌参数由
+  `GameEngine::normalized_setup()` 物化进 `Session.setup`，参数冲突的后来者另开一桌。
+- 牌面输出改为 Unicode 扑克牌字符；`Card::parse` 仍接受旧 ASCII 作为输入别名。
+- 洗牌改为会话种子 + 手号派生的每手种子；`admin_view` 暴露 `seed`，`seed` 列入
+  `sensitive_keys`，公开视图不含。相同 seed 可复现同一手牌，每一手使用不同种子。
+- `your_turn` / `not_your_turn` 提示词补充每名玩家的本轮/本手投入、状态、最后动作、
+  主池/边池拆分、当前下注与最近动作。

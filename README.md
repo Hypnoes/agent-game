@@ -151,7 +151,7 @@ pub trait GameEngine: std::fmt::Debug + Send {
     fn signal(&self) -> Arc<ChangeSignal>;            // 等待原语
     fn is_ready_for(&self, idx: usize) -> bool;       // 有默认值：单人游戏永不等待
     fn prompts(&self) -> &PromptStore;
-    // …还有 find_player_by_token / player_tokens / setup_params
+    // …还有 find_player_by_token / player_tokens / normalized_setup
 }
 ```
 
@@ -202,7 +202,7 @@ cargo mutants -p agent-game-server-core     # 变异测试
 |------|------|------|
 | 猜数字 | 单人 | 1-100 范围内猜目标数字 |
 | 大话骰 | 多人 | 吹牛/撒谎骰子，轮流叫数，1 百搭；3 人及以上时输一轮只掉一颗骰子，掉光才出局 |
-| 德州扑克 | 多人 | 无限注德州扑克，2-8 人；盲注轮转、四个下注轮、边池结算、筹码淘汰，完成 `hands_limit` 手后按筹码判胜 |
+| 德州扑克 | 多人 | 无限注德州扑克，2-8 人；固定盲注 1/2，筹码面额 1/5/25；第一人用 `player_count` 与 `starting_stack_bb`（20-100 个大盲）定桌，盲注轮转、四个下注轮、边池结算、筹码淘汰，完成 50 手后按筹码判胜 |
 
 ## 管理后台
 
@@ -214,5 +214,5 @@ http://localhost:8800/admin?token=&lt;ADMIN_TOKEN&gt;
 - `WS /api/v1/admin/ws` 实时推送（只推"状态变了"，不含内容）
 - 全部需 `X-Admin-Token`；`/admin` 只在请求方已出示该 token 时才把它注入页面
 
-`target` / `all_dice` 这类秘密信息只能通过 `/api/v1/admin/*` 看到，
+`target` / `all_dice` / `seed` 这类秘密信息只能通过 `/api/v1/admin/*` 看到，
 `GET /api/v1/games/{id}` 只返回公开视图。

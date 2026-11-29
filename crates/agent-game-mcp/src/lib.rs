@@ -211,6 +211,26 @@ impl AgentGameServer {
         let explicit_session_id = args.optional_str("session_id")?.map(ToOwned::to_owned);
         let player_token = args.player_token()?.map(ToOwned::to_owned);
 
+        // `join` 无论走 token 重连还是大厅匹配，都先过注册表的建桌参数校验：
+        // 旧参数、越界值或显式 seed 不能因为定位到了已有会话就被接受。
+        if action == "join" {
+            let mut setup = args.raw.clone();
+            for transport_only in [
+                "player_token",
+                "player_name",
+                "session_id",
+                "timeout",
+                "action",
+            ] {
+                setup.remove(transport_only);
+            }
+            if let Some(meta) = registry.get(game_type)
+                && let Some(validate) = meta.validate_create
+            {
+                validate(&CreateParams::new(setup)).map_err(EngineError::invalid)?;
+            }
+        }
+
         let cached = self.cache.remember(session_key);
         let starting = action == "start";
         if starting {
@@ -227,10 +247,22 @@ impl AgentGameServer {
         }
 
         if session_id.is_none() {
-            session_id = cached.get(game_type).filter(|_| !starting).cloned();
-            if let (Some(cached_id), true) = (session_id.clone(), action == "join") {
-                // join 前先看缓存的会话是否还在、是否已结束
-                let stale = match self.manager.get(&cached_id) {
+            // 有建桌参数校验器的游戏，`join` 必须经过大厅匹配：第一人的建桌参数
+            // 要参与匹配，参数冲突时另开一桌。没有校验器的游戏保留原来的连接
+            // 缓存行为，避免无关游戏被这次改动影响。
+            let join_needs_lobby = action == "join"
+                && registry
+                    .get(game_type)
+                    .is_some_and(|meta| meta.validate_create.is_some());
+            session_id = cached
+                .get(game_type)
+                .filter(|_| !starting && !join_needs_lobby)
+                .cloned();
+            // 缓存里的对局可能已经结束：join 不能回到一局打完的牌桌。
+            if action == "join"
+                && let Some(id) = session_id.clone()
+            {
+                let stale = match self.manager.get(&id) {
                     None => true,
                     Some(session) => session.engine.lock().await.is_finished(),
                 };
@@ -285,6 +317,26 @@ impl AgentGameServer {
                 "会话 {} 属于 {}，不能用于 {game_type}",
                 session.id, session.game_type
             )));
+        }
+
+        if action == "join" {
+            let mut setup = args.raw.clone();
+            for transport_only in [
+                "player_token",
+                "player_name",
+                "session_id",
+                "timeout",
+                "action",
+            ] {
+                setup.remove(transport_only);
+            }
+            let conflict = {
+                let engine = session.engine.lock().await;
+                engine.setup_conflict(&CreateParams::new(setup))
+            };
+            if let Some(message) = conflict {
+                return Err(EngineError::invalid(message));
+            }
         }
 
         // 显式指定会话 + 无 token 等于按索引直取别人的对局。

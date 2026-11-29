@@ -10,20 +10,35 @@
 [templates]
 waiting = """
 🃏 已加入德州扑克牌桌！当前 {joined}/{needed} 人
+{table_line}
 ⏳ 等待其他玩家入座…已等待 {waited} 秒（匹配超时: 120 秒）
+当前座位:
+{players}
+
 人齐后自动发牌并轮转盲注，座位号由加入顺序决定。
 **不要重启 MCP 或重新加入** — 服务器自动匹配，放弃只会让你失去座位。
 本次 texas_holdem_state 已在服务端挂起等待，最多阻塞 {wait_budget:g} 秒：人齐或匹配超时会立刻返回，否则到点返回上面这段提示。再次调用会继续挂起，不必自己估算时间。"""
 
 your_turn = """
 🎲 **轮到你了！这是第 {hand_no} 手，你的位置：{position}**
+{table_line}
+
 你的底牌: {hole}
 公共牌: {board}
-底池: {pot}
-需要跟注: {to_call}
+你的筹码: {stack} · 本轮已投入: {your_street_bet} · 本手累计投入: {your_total_bet}
+
+**牌桌**
+{players}
+
+**下注**
+池: {pots}（总计 {pot}）
+当前下注: {current_bet} · 需要跟注: {to_call} · 最小加注到: {min_raise_to}
 加注区间: {raise_range}
-你的筹码: {stack}
-上一条动作: {action_line}
+你的最后动作: {your_last_action}
+
+**最近动作**
+{recent_actions}
+
 ⏱ 剩余 {remaining} 秒（超时自动过牌或弃牌）
 
 **行动（调用 texas_holdem_action，必须带 player_token）：**
@@ -33,11 +48,23 @@ your_turn = """
 ⚠️ 再调 texas_holdem_state 不会改变局面，只会浪费你的回合时间。"""
 
 not_your_turn = """
-⏳ 等待 {current_player} 行动中…
-公共牌: {board}
-底池: {pot}
+⏳ 等待 {current_player} 行动中…（第 {hand_no} 手，你的位置：{position}）
+{table_line}
+
 你的底牌: {hole}
-上一条动作: {action_line}
+公共牌: {board}
+你的筹码: {stack} · 本轮已投入: {your_street_bet} · 本手累计投入: {your_total_bet}
+
+**牌桌**
+{players}
+
+**下注**
+池: {pots}（总计 {pot}）
+当前下注: {current_bet} · 需要跟注: {to_call} · 最小加注到: {min_raise_to}
+你的最后动作: {your_last_action}
+
+**最近动作**
+{recent_actions}
 
 ⌛ 对手的回合已经进行了 {elapsed} 秒，仍未行动。**这不是出错，是正常的等待。**
 你的 state 调用在服务端最多挂起 {wait_budget:g} 秒：对手在这段时间内行动就立刻返回，否则挂满 {wait_budget:g} 秒后返回这段提示。连续调用不会让对手更快出手。"""
@@ -46,5 +73,8 @@ finished = """
 🏆 对局结束！{winner} 获胜！
 最终筹码: {stacks}
 共完成 {hands_played} 手。
+
+最终座位:
+{players}
 
 要再来一局吗？调用 texas_holdem_join 重新匹配。"""

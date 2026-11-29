@@ -17,7 +17,8 @@
 | [007](./007-testing-gate.md) | [#9](https://github.com/Hypnoes/agent-game/issues/9) | 测试替身不许进发布产物 | 005 | 规划中 |
 | [008](./008-liars-dice-modelling.md) | [#10](https://github.com/Hypnoes/agent-game/issues/10) | LiarsDice 建模收紧 | 005 | 规划中 |
 | [009](./009-phase-enum.md) | [#11](https://github.com/Hypnoes/agent-game/issues/11) | phase 枚举化，消除框架硬编码 | 008 | 规划中 |
-| [011](./011-texas-holdem.md) | [#24](https://github.com/Hypnoes/agent-game/issues/24) | 德州扑克（2-8 人）游戏引擎 | 005 | 实施中 |
+| [011](./011-texas-holdem.md) | [#24](https://github.com/Hypnoes/agent-game/issues/24) | 德州扑克（2-8 人）游戏引擎 | 005 | 已合并 |
+| [026](./026-texas-holdem-ux.md) | [#26](https://github.com/Hypnoes/agent-game/issues/26) | 德州扑克：桌面信息、Unicode 牌面、可复现洗牌与固定桌参数 | 011 | 实施中 |
 
 005 之后这批的依赖关系：**006 与 007 互相独立**（一个删死代码、一个管测试替身的
 编译门控），可以并行；**008 依赖 005**（要改 `LiarsDiceEngine` 的内部表示）；
