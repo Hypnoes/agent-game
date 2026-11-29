@@ -113,10 +113,10 @@ async fn the_tools_listing_can_be_filtered_by_game_type() {
     assert_eq!(games.len(), 1, "过滤后只剩一款游戏");
     assert_eq!(games[0]["game_type"], "liars_dice");
 
-    // 不带过滤时两款都在
+    // 不带过滤时三款都在
     let (_, body) = get(app, "/api/v1/games/tools").await;
     let games: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(games["games"].as_array().unwrap().len(), 2);
+    assert_eq!(games["games"].as_array().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -270,13 +270,13 @@ async fn health_reports_the_session_count() {
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["sessions"], 1);
     assert_eq!(body["ok"], true);
-    // 不能只断言 `is_array()`：空数组也过。这里注册了两个游戏，断言内容。
+    // 不能只断言 `is_array()`：空数组也过。这里注册了三个游戏，断言内容。
     let games = body["games"]
         .as_array()
         .unwrap_or_else(|| panic!("/health 的 games 必须是数组: {body}"));
     assert!(
         !games.is_empty(),
-        "注册表里有两个游戏，/health 的 games 不该为空: {body}"
+        "注册表里有三个游戏，/health 的 games 不该为空: {body}"
     );
     let names: Vec<&str> = games.iter().filter_map(|g| g.as_str()).collect();
     assert_eq!(

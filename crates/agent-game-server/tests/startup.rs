@@ -58,13 +58,13 @@ fn the_version_comes_from_cargo_not_a_literal() {
 }
 
 // ═══════════════════════════════════════════
-// 注册表：两个内置游戏
+// 注册表：三个内置游戏
 // ═══════════════════════════════════════════
 
 #[test]
-fn the_default_registry_has_both_games_with_their_display_names() {
+fn the_default_registry_has_every_game_with_its_display_name() {
     let registry = build_registry();
-    assert_eq!(registry.len(), 2);
+    assert_eq!(registry.len(), 3);
     assert_eq!(
         registry.get("guess_number").map(|m| m.display_name),
         Some("猜数字")
@@ -72,6 +72,10 @@ fn the_default_registry_has_both_games_with_their_display_names() {
     assert_eq!(
         registry.get("liars_dice").map(|m| m.display_name),
         Some("大话骰")
+    );
+    assert_eq!(
+        registry.get("texas_holdem").map(|m| m.display_name),
+        Some("德州扑克")
     );
 }
 
@@ -219,14 +223,14 @@ fn with_prompt_lock<R>(f: impl FnOnce() -> R) -> R {
 
 /// 借用引擎的共享提示词仓库。
 ///
-/// **两个引擎各有一份 `OnceLock`**（`liars_dice.rs` 与 `guess_number.rs` 各自
-/// 一个 `static PROMPTS`）。`apply_prompt_dir` 会给**每一个**注册引擎的 store
-/// 设目录，所以清理也必须两份都清——只清 `liars_dice` 那份的话，
-/// `guess_number` 那份会带着上一个用例的临时目录进入下一个用例，
-/// 表现为"偶尔读到不该存在的磁盘提示词"。
+/// **三个引擎各有一份 `OnceLock`**（`liars_dice.rs`、`guess_number.rs` 与
+/// `texas_holdem/engine.rs` 各一个 `static PROMPTS`）。`apply_prompt_dir` 会给
+/// **每一个**注册引擎的 store 设目录，所以清理也必须三份都清——只清 `liars_dice`
+/// 那份的话，另外两份会带着上一个用例的临时目录进入下一个用例，表现为"偶尔读到
+/// 不该存在的磁盘提示词"。
 fn with_shared_prompt_store<R>(f: impl FnOnce(&PromptStore) -> R) -> R {
     use agent_game_server_core::GameEngine as _;
-    use agent_game_server_core::games::{GuessNumberEngine, LiarsDiceEngine};
+    use agent_game_server_core::games::{GuessNumberEngine, LiarsDiceEngine, TexasHoldemEngine};
 
     let liars = LiarsDiceEngine::new(
         &agent_game_server_core::CreateParams::default(),
@@ -238,11 +242,16 @@ fn with_shared_prompt_store<R>(f: impl FnOnce(&PromptStore) -> R) -> R {
         &Config::default(),
     )
     .unwrap();
+    let holdem = TexasHoldemEngine::new(
+        &agent_game_server_core::CreateParams::default(),
+        &Config::default(),
+    )
+    .unwrap();
 
     // 用 RAII guard 而不是"闭包跑完再复位"：闭包 panic 时那行复位不会执行，
     // 残留的临时目录会让**后续用例**次生失败，把一次断言失败变成一片红。
     let _cleanup = PromptStoreReset {
-        stores: vec![liars.prompts(), guess.prompts()],
+        stores: vec![liars.prompts(), guess.prompts(), holdem.prompts()],
     };
 
     f(liars.prompts())
@@ -279,9 +288,10 @@ fn reloading_reports_every_registered_engine() {
     with_prompt_lock(|| {
         let state = AppState::with_defaults("tok".to_owned());
         let reloaded = reload_all_prompts(&state);
-        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded.len(), 3);
         assert!(reloaded.contains(&"guess_number"));
         assert!(reloaded.contains(&"liars_dice"));
+        assert!(reloaded.contains(&"texas_holdem"));
     });
 }
 

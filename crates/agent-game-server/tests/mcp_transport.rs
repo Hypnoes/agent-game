@@ -6,7 +6,8 @@
 //!    客户端直接失败；这里用 `nest_service`，用真实 `POST initialize` 断言 200。
 //! 2. **`Mcp-Session-Id` 只是连接缓存键，身份只来自 `player_token`**。
 //!    同一个 token 从两条连接进来必须回到同一局。
-//! 3. **工具面**：7 个工具、`required` 正确、未知工具报错不建局。
+//! 3. **工具面**：10 个工具（猜数字 3、大话骰 4、德州扑克 3）、`required` 正确、
+//!    未知工具报错不建局。
 //!
 //! 走真实 `TcpListener` + `reqwest`，因为 MCP 的 Streamable HTTP 涉及 SSE 流
 //! 与请求头回写，内存传输会绕过一部分真实行为。
@@ -209,7 +210,7 @@ async fn tools_are_listed_with_their_required_fields() {
     let session = server.handshake().await;
     let tools = server.list_tools(&session).await;
 
-    assert_eq!(tools.len(), 7, "{tools:?}");
+    assert_eq!(tools.len(), 10, "{tools:?}");
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or_default())
@@ -222,6 +223,9 @@ async fn tools_are_listed_with_their_required_fields() {
         "liars_dice_state",
         "liars_dice_bid",
         "liars_dice_challenge",
+        "texas_holdem_join",
+        "texas_holdem_state",
+        "texas_holdem_action",
     ] {
         assert!(names.contains(&expected), "缺少工具 {expected}: {names:?}");
     }
@@ -607,4 +611,64 @@ async fn the_admin_websocket_rejects_missing_and_wrong_tokens() {
         .await
         .unwrap();
     assert_eq!(response.status(), 403, "错 token 的 WS 必须被拒绝");
+}
+
+// ═══════════════════════════════════════════
+// 德州扑克：工具动作的动词在参数里
+// ═══════════════════════════════════════════
+
+#[tokio::test]
+async fn a_texas_holdem_table_can_be_played_through_mcp() {
+    // `texas_holdem_action` 的工具名后缀是 "action"，真正的动词在参数里。
+    // 这条用例走真实的 MCP 调用链，证明引擎接受这种形状。
+    let server = Server::start().await;
+    let session = server.handshake().await;
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"player_name": "Alice", "player_count": 2}),
+        )
+        .await;
+    assert!(!error, "{text}");
+    let alice = extract_token(&text).expect("提示词里应有 token");
+
+    let (error, text) = server
+        .call(&session, "texas_holdem_join", json!({"player_name": "Bob"}))
+        .await;
+    assert!(!error, "{text}");
+    let bob = extract_token(&text).expect("提示词里应有 token");
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_action",
+            json!({"player_index": 0, "player_token": alice, "action": "call"}),
+        )
+        .await;
+    assert!(!error, "{text}");
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_action",
+            json!({"player_index": 1, "player_token": bob, "action": "check"}),
+        )
+        .await;
+    assert!(!error, "{text}");
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_state",
+            json!({"player_index": 1, "player_token": bob, "timeout": 0}),
+        )
+        .await;
+    assert!(!error, "{text}");
+    assert!(text.contains("公共牌"), "换街之后提示词要带公共牌: {text}");
+    assert_eq!(
+        server.state.manager.len(),
+        1,
+        "两名玩家必须坐在同一张桌子上"
+    );
 }

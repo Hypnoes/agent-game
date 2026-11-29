@@ -10,14 +10,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use agent_game_server_core::games::{GuessNumberEngine, LiarsDiceEngine};
+use agent_game_server_core::games::{GuessNumberEngine, LiarsDiceEngine, TexasHoldemEngine};
 use agent_game_server_core::{Config, GameManager, GameMeta, PlayerMode, Registry, VERSION};
 use axum::extract::FromRef;
 use serde_json::Value;
 
 use crate::broadcast::AdminBroadcast;
 
-/// 两个内置引擎。
+/// 三个内置引擎。
 pub fn build_registry() -> Registry {
     let mut registry = Registry::new();
     registry.register(
@@ -35,6 +35,14 @@ pub fn build_registry() -> Registry {
         })
         .with_display_name("大话骰")
         .with_tools(agent_game_server_core::games::liars_dice::tools()),
+    );
+    registry.register(
+        GameMeta::new("texas_holdem", PlayerMode::Multi, |params, config| {
+            TexasHoldemEngine::new(params, config)
+                .map(|engine| Box::new(engine) as agent_game_server_core::BoxedEngine)
+        })
+        .with_display_name("德州扑克")
+        .with_tools(agent_game_server_core::games::texas_holdem::tools()),
     );
     registry
 }
@@ -65,7 +73,7 @@ impl AppState {
         }
     }
 
-    /// 用两个内置引擎与默认配置构造。
+    /// 用三个内置引擎与默认配置构造。
     #[must_use]
     pub fn with_defaults(admin_token: String) -> Self {
         Self::new(build_registry(), Config::default(), admin_token)
@@ -185,11 +193,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_registry_has_both_games_with_display_names() {
+    fn default_registry_has_every_game_with_its_display_name() {
         let registry = build_registry();
-        assert_eq!(registry.len(), 2);
+        assert_eq!(registry.len(), 3);
         assert_eq!(registry.get("guess_number").unwrap().display_name, "猜数字");
         assert_eq!(registry.get("liars_dice").unwrap().display_name, "大话骰");
+        assert_eq!(
+            registry.get("texas_holdem").unwrap().display_name,
+            "德州扑克"
+        );
     }
 
     #[test]
@@ -201,6 +213,10 @@ mod tests {
         );
         assert_eq!(
             registry.get("liars_dice").unwrap().player_mode,
+            PlayerMode::Multi
+        );
+        assert_eq!(
+            registry.get("texas_holdem").unwrap().player_mode,
             PlayerMode::Multi
         );
     }
@@ -232,10 +248,10 @@ mod tests {
     }
 
     #[test]
-    fn reload_reports_both_engines() {
+    fn reload_reports_every_engine() {
         let state = AppState::with_defaults("x".to_owned());
         let reloaded = reload_all_prompts(&state);
-        assert_eq!(reloaded, vec!["guess_number", "liars_dice"]);
+        assert_eq!(reloaded, vec!["guess_number", "liars_dice", "texas_holdem"]);
     }
 
     #[test]
@@ -244,5 +260,6 @@ mod tests {
         let names = display_names(&state.manager);
         assert_eq!(names["guess_number"], "猜数字");
         assert_eq!(names["liars_dice"], "大话骰");
+        assert_eq!(names["texas_holdem"], "德州扑克");
     }
 }

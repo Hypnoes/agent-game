@@ -43,7 +43,7 @@ flowchart TB
 |---|---|---|
 | `agent-game-server-infra` | 预算、配置、错误、身份、等待原语、提示词、参数解析 | 无网络、无 axum |
 | `agent-game-server-domain` | 引擎协议、大厅匹配、会话生命周期、注册表、监督者 | infra |
-| `agent-game-server-core` | 具体规则（大话骰、猜数字） | domain + infra |
+| `agent-game-server-core` | 具体规则（德州扑克、大话骰、猜数字） | domain + infra |
 | `agent-game-server-mcp` | `rmcp::ServerHandler` 适配：工具定义 + 一次调用 | core + rmcp |
 | `agent-game-server-server` | axum app：REST + Admin + WS + `/mcp` 挂载 + 轮询 | core + mcp + axum |
 
@@ -202,6 +202,7 @@ cargo mutants -p agent-game-server-core     # 变异测试
 |------|------|------|
 | 猜数字 | 单人 | 1-100 范围内猜目标数字 |
 | 大话骰 | 多人 | 吹牛/撒谎骰子，轮流叫数，1 百搭；3 人及以上时输一轮只掉一颗骰子，掉光才出局 |
+| 德州扑克 | 多人 | 无限注德州扑克，2-8 人；盲注轮转、四个下注轮、边池结算、筹码淘汰，完成 `hands_limit` 手后按筹码判胜 |
 
 ## 管理后台
 
