@@ -29,6 +29,7 @@
 //!   的只读形式。
 //! - [`tools`]：三个 MCP 工具声明。
 //! - [`validate_create_params`]：注册表在匹配前调用的建桌参数校验入口。
+//! - [`validate_create_params_admin`]：管理/诊断建桌的校验入口，允许显式 `seed`。
 //! - [`cards`] / [`hand`] / [`pot`]：牌、牌型与边池的纯函数，供引擎与测试使用。
 //!
 //! # 模块级约束

@@ -83,7 +83,8 @@ impl GameManager {
 
         // 带 seed 的管理建桌必须新建对局：等待桌的 seed 已经确定，复用会把
         // 管理员指定的 seed 静默丢掉，admin_view 就会展示另一局的种子。
-        let seeded_admin = admin && params.raw.contains_key("seed");
+        // `seed: null` 等价于没给 seed，不参与匹配。
+        let seeded_admin = admin && params.raw.get("seed").is_some_and(|value| !value.is_null());
 
         // 校验必须发生在匹配之前：否则非法参数会被“并进已有等待桌”的快捷路径
         // 绕过，同一个请求是否报错取决于当前有没有空桌。

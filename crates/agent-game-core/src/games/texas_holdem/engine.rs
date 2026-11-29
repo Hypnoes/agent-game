@@ -2593,6 +2593,35 @@ mod tests {
     }
 
     #[test]
+    fn admin_seed_validation_covers_u64_boundaries_and_invalid_types() {
+        for seed in [0_u64, u64::MAX] {
+            let params = create_params(&[("seed", Value::from(seed))]);
+            assert!(
+                validate_create_params_admin(&params).is_ok(),
+                "管理建桌必须接受合法 seed {seed}"
+            );
+            let engine = TexasHoldemEngine::new(&params, &Config::default()).unwrap();
+            assert_eq!(engine.seed(), seed);
+        }
+        for bad in [
+            Value::from(-1),
+            Value::from(1.5),
+            Value::Bool(true),
+            Value::String("1".to_owned()),
+        ] {
+            let params = create_params(&[("seed", bad.clone())]);
+            assert!(
+                validate_create_params_admin(&params).is_err(),
+                "管理建桌必须拒绝非法 seed {bad}"
+            );
+        }
+        assert!(
+            validate_create_params(&create_params(&[("seed", Value::from(0))])).is_err(),
+            "普通建桌不能接受 seed"
+        );
+    }
+
+    #[test]
     fn production_defaults_use_fixed_blinds_and_100bb() {
         let engine = TexasHoldemEngine::new(&CreateParams::default(), &Config::default()).unwrap();
         let table = engine.table();

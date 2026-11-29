@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use agent_game_server_core::games::texas_holdem::{
-    Card, TexasHoldemEngine, tools, validate_create_params,
+    Card, TexasHoldemEngine, tools, validate_create_params, validate_create_params_admin,
 };
 use agent_game_server_core::{
     ActionParams, BoxedEngine, Config, CreateParams, GameEngine, GameManager, GameMeta, PlayerMode,
@@ -183,7 +183,8 @@ fn texas_manager_with_hand_limit(limit: Option<u32>) -> GameManager {
         })
         .with_display_name("德州扑克")
         .with_tools(tools())
-        .with_validator(validate_create_params),
+        .with_validator(validate_create_params)
+        .with_admin_validator(validate_create_params_admin),
     );
     GameManager::new(registry, Config::default())
 }
@@ -423,6 +424,28 @@ async fn non_default_first_player_params_are_materialized() {
         different_seats.setup.get("starting_stack_bb"),
         Some(&Value::from(20))
     );
+}
+
+#[tokio::test]
+async fn admin_create_accepts_u64_seed_boundaries() {
+    let manager = texas_manager();
+    let now = Instant::now();
+    for seed in [0_u64, u64::MAX] {
+        let session = manager
+            .create_admin(
+                "texas_holdem",
+                create_params(&[("seed", Value::from(seed))]),
+                now,
+            )
+            .await
+            .unwrap();
+        let engine = session.engine.lock().await;
+        assert_eq!(
+            engine.admin_view()["seed"],
+            Value::String(seed.to_string()),
+            "管理建桌必须接受 seed {seed} 并以字符串返回"
+        );
+    }
 }
 
 #[tokio::test]
