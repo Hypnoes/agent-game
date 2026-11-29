@@ -704,6 +704,20 @@ async fn join_validation_runs_even_with_token_or_session_id() {
         .await;
     assert!(error, "带有效 token 也不能指定 seed: {text}");
     assert!(text.contains("seed"), "{text}");
+
+    let (error, text) = server
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({
+                "player_name": "Alice",
+                "player_token": token,
+                "starting_stack_bb": 20,
+            }),
+        )
+        .await;
+    assert!(error, "带有效 token 也不能忽略与目标桌冲突的参数: {text}");
+    assert!(text.contains("另开一桌"), "{text}");
     assert_eq!(server.state.manager.len(), 1, "非法 join 不能建局或入座");
 }
 

@@ -49,6 +49,8 @@ pub mod hand;
 pub mod pot;
 
 pub use cards::{Card, Deck, Suit};
-pub use engine::{TableConfig, TexasHoldemEngine, tools, validate_create_params};
+pub use engine::{
+    TableConfig, TexasHoldemEngine, tools, validate_create_params, validate_create_params_admin,
+};
 pub use hand::{HandCategory, HandRank, evaluate_best, evaluate_five};
 pub use pot::{Contribution, Pot, PotSplit, distribute, layers, split};

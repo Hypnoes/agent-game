@@ -67,6 +67,8 @@ pub struct GameMeta {
     /// 建桌参数校验器。大厅在**匹配或新建之前**运行它，保证非法参数不会被
     /// “并进已有等待桌”的快捷路径绕过。
     pub validate_create: Option<fn(&CreateParams) -> Result<(), String>>,
+    /// 管理/诊断建桌参数校验器。与普通校验器的区别是允许显式 `seed`。
+    pub validate_create_admin: Option<fn(&CreateParams) -> Result<(), String>>,
 }
 
 impl std::fmt::Debug for GameMeta {
@@ -77,6 +79,7 @@ impl std::fmt::Debug for GameMeta {
             .field("player_mode", &self.player_mode)
             .field("tools", &self.tools.len())
             .field("has_validator", &self.validate_create.is_some())
+            .field("has_admin_validator", &self.validate_create_admin.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -94,6 +97,7 @@ impl GameMeta {
             tools: Vec::new(),
             factory: Arc::new(factory),
             validate_create: None,
+            validate_create_admin: None,
         }
     }
 
@@ -104,6 +108,16 @@ impl GameMeta {
     #[must_use]
     pub fn with_validator(mut self, validate: fn(&CreateParams) -> Result<(), String>) -> Self {
         self.validate_create = Some(validate);
+        self
+    }
+
+    /// 声明管理/诊断建桌校验器；它允许显式 `seed`，其余规则与普通校验器一致。
+    #[must_use]
+    pub fn with_admin_validator(
+        mut self,
+        validate: fn(&CreateParams) -> Result<(), String>,
+    ) -> Self {
+        self.validate_create_admin = Some(validate);
         self
     }
 

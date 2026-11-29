@@ -43,7 +43,10 @@ pub fn build_registry() -> Registry {
         })
         .with_display_name("德州扑克")
         .with_tools(agent_game_server_core::games::texas_holdem::tools())
-        .with_validator(agent_game_server_core::games::texas_holdem::validate_create_params),
+        .with_validator(agent_game_server_core::games::texas_holdem::validate_create_params)
+        .with_admin_validator(
+            agent_game_server_core::games::texas_holdem::validate_create_params_admin,
+        ),
     );
     registry
 }

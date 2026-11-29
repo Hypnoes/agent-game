@@ -319,6 +319,26 @@ impl AgentGameServer {
             )));
         }
 
+        if action == "join" {
+            let mut setup = args.raw.clone();
+            for transport_only in [
+                "player_token",
+                "player_name",
+                "session_id",
+                "timeout",
+                "action",
+            ] {
+                setup.remove(transport_only);
+            }
+            let conflict = {
+                let engine = session.engine.lock().await;
+                engine.setup_conflict(&CreateParams::new(setup))
+            };
+            if let Some(message) = conflict {
+                return Err(EngineError::invalid(message));
+            }
+        }
+
         // 显式指定会话 + 无 token 等于按索引直取别人的对局。
         let multi = session.engine.lock().await.player_mode().is_multi();
         if explicit_session_id.is_some() && player_token.is_none() && multi {

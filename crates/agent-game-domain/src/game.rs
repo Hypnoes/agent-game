@@ -244,6 +244,15 @@ pub trait GameEngine: std::fmt::Debug + Send {
         None
     }
 
+    /// 显式指定会话的 `join` 请求是否与这张桌的实际配置冲突。
+    ///
+    /// 默认 `None`：没有可冲突的建桌参数。带桌参数的引擎在发现请求值与自身
+    /// 配置不一致时返回一段给调用方看的说明；调用方应拒绝该 `join`，让调用方
+    /// 改用不带参数的重连或另开一桌。
+    fn setup_conflict(&self, _params: &CreateParams) -> Option<String> {
+        None
+    }
+
     /// 提示词仓库（热重载用）。
     fn prompts(&self) -> &PromptStore;
 

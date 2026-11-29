@@ -58,15 +58,50 @@ fn shared_prompts() -> &'static PromptStore {
     PROMPTS.get_or_init(|| PromptStore::new(PROMPT_TOML))
 }
 
-/// 校验建桌参数。大厅在匹配之前调用它，避免非法参数被“并进等待桌”绕过。
+/// 校验普通建桌参数。大厅在匹配之前调用它。
 ///
-/// `seed` 不是普通建桌参数：显式 seed 能让调用方预先算出整局牌序，因此只允许
-/// 测试/诊断构建通过 `set_seed` 注入。普通请求带 `seed` 会被拒绝。
+/// `seed` 不是普通建桌参数：显式 seed 能让调用方预先算出整局牌序，因此普通
+/// 请求带 `seed` 会被拒绝；只有已鉴权的管理创建入口使用
+/// [`validate_create_params_admin`]。
 ///
 /// # Errors
 /// 建桌参数类型/范围非法、使用了已删除的旧参数，或尝试指定 `seed`。
 pub fn validate_create_params(params: &CreateParams) -> Result<(), String> {
-    TableConfig::from_create_params(params).map(|_| ())
+    TableConfig::from_create_params(params)?;
+    if params.raw.contains_key("seed") {
+        return Err("seed 仅用于已鉴权的管理/诊断建桌，普通建桌使用服务端随机种子".to_owned());
+    }
+    Ok(())
+}
+
+/// 校验管理/诊断建桌参数：允许显式 `seed`，其余规则与普通建桌一致。
+///
+/// # Errors
+/// 建桌参数类型/范围非法、使用了已删除的旧参数，或 `seed` 不是 u64。
+pub fn validate_create_params_admin(params: &CreateParams) -> Result<(), String> {
+    TableConfig::from_create_params(params)?;
+    seed_value(params)?;
+    Ok(())
+}
+
+/// 解析可选的会话种子。
+fn seed_value(params: &CreateParams) -> Result<Option<u64>, String> {
+    match params.get("seed") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("seed 必须是 0 到 {} 的整数，收到: {number}", u64::MAX)),
+        Some(other) => Err(format!(
+            "seed 必须是 0 到 {} 的整数，收到: {other}",
+            u64::MAX
+        )),
+    }
+}
+
+/// 会话种子：显式传入（仅管理/诊断入口可到达）则用于复现，否则随机生成。
+fn seed_from_params(params: &CreateParams) -> Result<u64, String> {
+    Ok(seed_value(params)?.unwrap_or_else(|| rand::rng().random()))
 }
 
 /// 把会话种子与手号混合成这一手的洗牌种子。
@@ -84,8 +119,9 @@ fn hand_seed(base: u64, hand_no: u32) -> u64 {
 /// 省略的键不参与匹配，玩家会并进已有的等待桌。
 ///
 /// 盲注固定为 1/2，筹码面额为 1/5/25。客户端只能选择座位数与按大盲计的初始
-/// 筹码；`seed` 不是普通建桌参数，普通构建会拒绝显式 seed，测试/诊断构建通过
-/// `set_seed` 注入。其余规则由服务端固定，避免同一桌出现两套盲注。
+/// 筹码；`seed` 不是普通建桌参数：普通请求会被拒绝，带 `X-Admin-Token` 的管理
+/// 建桌可以指定 seed 复现牌序，测试/诊断构建也可以通过 `set_seed` 注入。其余
+/// 规则由服务端固定，避免同一桌出现两套盲注。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableConfig {
     /// 座位数，2-8。
@@ -106,8 +142,9 @@ impl TableConfig {
     /// 从创建参数解析建桌配置。
     ///
     /// # Errors
-    /// 类型不对、越界、使用了已删除的旧参数（`small_blind` / `big_blind` /
-    /// `starting_stack` / `hands_limit`），或尝试指定 `seed` 时返回错误文本。
+    /// 类型不对、越界，或使用了已删除的旧参数（`small_blind` / `big_blind` /
+    /// `starting_stack` / `hands_limit`）时返回错误文本。`seed` 的准入由上层
+    /// 校验器决定，本函数不检查它。
     pub fn from_create_params(params: &CreateParams) -> Result<Self, String> {
         for removed in ["small_blind", "big_blind", "starting_stack", "hands_limit"] {
             if params.raw.contains_key(removed) {
@@ -117,9 +154,6 @@ impl TableConfig {
                      手数上限固定为 {DEFAULT_HANDS_LIMIT}"
                 ));
             }
-        }
-        if params.raw.contains_key("seed") {
-            return Err("seed 仅用于测试/诊断构建，普通建桌使用服务端随机种子".to_owned());
         }
 
         let player_count_raw = params
@@ -608,7 +642,7 @@ impl TexasHoldemEngine {
     /// 建桌参数不合法时返回错误文本。
     pub fn new(params: &CreateParams, config: &Config) -> Result<Self, String> {
         let table = TableConfig::from_create_params(params)?;
-        let seed = rand::rng().random();
+        let seed = seed_from_params(params)?;
         Ok(Self {
             config: table,
             seed,
@@ -2041,7 +2075,7 @@ impl GameEngine for TexasHoldemEngine {
                         .collect(),
                 ),
             );
-            map.insert("seed".to_owned(), Value::from(self.seed));
+            map.insert("seed".to_owned(), Value::String(self.seed.to_string()));
         }
         view
     }
@@ -2164,6 +2198,26 @@ impl GameEngine for TexasHoldemEngine {
 
     fn normalized_setup(&self) -> Option<CreateParams> {
         Some(self.config.to_create_params())
+    }
+
+    fn setup_conflict(&self, params: &CreateParams) -> Option<String> {
+        if let Ok(Some(wanted)) = params.get_i64("player_count")
+            && usize::try_from(wanted).ok() != Some(self.config.player_count)
+        {
+            return Some(format!(
+                "这张桌是 {} 人桌，请求指定 player_count={wanted}；请不带参数重连或另开一桌",
+                self.config.player_count
+            ));
+        }
+        if let Ok(Some(wanted)) = params.get_i64("starting_stack_bb")
+            && u32::try_from(wanted).ok() != Some(self.config.starting_stack_bb)
+        {
+            return Some(format!(
+                "这张桌的初始筹码是 {}BB，请求指定 starting_stack_bb={wanted}；请不带参数重连或另开一桌",
+                self.config.starting_stack_bb
+            ));
+        }
+        None
     }
 
     fn prompts(&self) -> &PromptStore {
@@ -2589,13 +2643,23 @@ mod tests {
             u64::MAX,
             "seed 是 u64，测试/诊断注入不能把高半区误判成非法"
         );
+        let mut precise = max_seed;
+        precise.set_seed(9_007_199_254_740_993);
+        assert_eq!(
+            precise.admin_view()["seed"],
+            Value::String("9007199254740993".to_owned()),
+            "admin 页用 JSON 数字会丢精度，seed 必须输出为字符串"
+        );
 
         let mut first = seed_engine(20_261_129);
         let mut second = seed_engine(20_261_129);
         let _p1 = join_all(&mut first, 2);
         let _p2 = join_all(&mut second, 2);
 
-        assert_eq!(first.admin_view()["seed"], Value::from(20_261_129_u64));
+        assert_eq!(
+            first.admin_view()["seed"],
+            Value::String("20261129".to_owned())
+        );
         assert!(first.public_view().get("seed").is_none());
         assert!(first.sensitive_keys().contains(&"seed"));
         assert_ne!(

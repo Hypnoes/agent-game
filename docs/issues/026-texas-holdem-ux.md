@@ -24,7 +24,7 @@ GitHub Issue：[#26](https://github.com/Hypnoes/agent-game/issues/26)
 - `admin_view` 含 `seed`，`sensitive_keys` 含 `seed`，公开视图不含。
 - 第一人省略参数时默认 100BB 被物化；显式 20BB 不能并进默认桌。
 - `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、
-  `cargo test --workspace` 全绿。
+  `cargo test --workspace` 全部通过。
 
 ## 实施结果
 

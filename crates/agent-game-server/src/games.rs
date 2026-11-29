@@ -94,14 +94,25 @@ pub fn list_tools(State(state): State<AppState>) -> Json<Value> {
 pub async fn create_game(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let params = parse_object(&body)?;
-    let session = state
-        .manager
-        .create(&id, CreateParams::new(params), Instant::now())
-        .await
-        .map_err(ApiError::invalid)?;
+    let admin = headers
+        .get("x-admin-token")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .is_some_and(|token| state.token_matches(token));
+    let params = CreateParams::new(params);
+    let session = if admin {
+        state
+            .manager
+            .create_admin(&id, params, Instant::now())
+            .await
+    } else {
+        state.manager.create(&id, params, Instant::now()).await
+    }
+    .map_err(ApiError::invalid)?;
 
     Ok(Json(json!({
         "session_id": session.id,
@@ -188,10 +199,18 @@ pub async fn act(
         let mut setup = params.clone();
         setup.remove("player_name");
         setup.remove("player_token");
+        let setup = CreateParams::new(setup);
         if let Some(meta) = state.manager.registry().get(session.game_type)
             && let Some(validate) = meta.validate_create
         {
-            validate(&CreateParams::new(setup)).map_err(ApiError::invalid)?;
+            validate(&setup).map_err(ApiError::invalid)?;
+        }
+        let conflict = {
+            let engine = session.engine.lock().await;
+            engine.setup_conflict(&setup)
+        };
+        if let Some(message) = conflict {
+            return Err(ApiError::invalid(message));
         }
     }
 

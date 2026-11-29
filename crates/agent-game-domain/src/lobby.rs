@@ -1,10 +1,12 @@
 //! 大厅：把一个请求匹配到已有对局，或新建一桌。
 //!
-//! 复用顺序（与 Python 版一致）：
+//! 处理顺序：
 //! 0. 先运行注册表声明的建桌参数校验；非法请求直接失败，不进入匹配。
 //! 1. 带 `player_token` 且命中某个**同类型、未结束**对局里的玩家 → 回到那一局。
 //! 2. 多人游戏里有一个 `waiting` 且创建参数兼容的对局 → 加入那一桌。
 //! 3. 否则新建；新对局采用引擎的 `normalized_setup()` 作为匹配配置。
+//!
+//! 带显式 `seed` 的管理建桌跳过 1/2，始终新建，避免复用等待桌时丢掉种子。
 //!
 //! 这段逻辑住在独立文件里，是因为"匹配"与"超时结算"各有独立不变量
 //! （AGENTS.md 第 3 条 vs 第 9/10 条），混在一个 impl 里时改一处必须读另一处。
@@ -35,6 +37,29 @@ impl GameManager {
         params: CreateParams,
         now: Instant,
     ) -> Result<Arc<Session>, String> {
+        self.create_with(game_type, params, now, false).await
+    }
+
+    /// 管理/诊断建桌：允许显式 `seed`，其余流程与 [`Self::create`] 相同。
+    ///
+    /// # Errors
+    /// 与 [`Self::create`] 相同。
+    pub async fn create_admin(
+        &self,
+        game_type: &str,
+        params: CreateParams,
+        now: Instant,
+    ) -> Result<Arc<Session>, String> {
+        self.create_with(game_type, params, now, true).await
+    }
+
+    async fn create_with(
+        &self,
+        game_type: &str,
+        params: CreateParams,
+        now: Instant,
+        admin: bool,
+    ) -> Result<Arc<Session>, String> {
         if !self.registry.contains(game_type) {
             let known = self.registry.game_types();
             return Err(format!("未知游戏类型: {game_type}。已注册: {known:?}"));
@@ -56,47 +81,58 @@ impl GameManager {
         // 把创建参数改成整体透传之后它立刻现形。
         setup.raw.remove("player_name");
 
+        // 带 seed 的管理建桌必须新建对局：等待桌的 seed 已经确定，复用会把
+        // 管理员指定的 seed 静默丢掉，admin_view 就会展示另一局的种子。
+        let seeded_admin = admin && params.raw.contains_key("seed");
+
         // 校验必须发生在匹配之前：否则非法参数会被“并进已有等待桌”的快捷路径
         // 绕过，同一个请求是否报错取决于当前有没有空桌。
-        if let Some(meta) = self.registry.get(game_type)
-            && let Some(validate) = meta.validate_create
-        {
-            validate(&setup)?;
-        }
-
-        let existing = self.session_list();
-
-        // 1. 断线重连：只认同类型、且未结束的对局
-        if let Some(token) = player_token.as_deref() {
-            for session in &existing {
-                if session.game_type != game_type || self.is_finished(session).await {
-                    continue;
-                }
-                let engine = session.engine.lock().await;
-                if engine.find_player_by_token(token).is_some() {
-                    drop(engine);
-                    return Ok(Arc::clone(session));
-                }
+        if let Some(meta) = self.registry.get(game_type) {
+            let validate = if admin {
+                meta.validate_create_admin.or(meta.validate_create)
+            } else {
+                meta.validate_create
+            };
+            if let Some(validate) = validate {
+                validate(&setup)?;
             }
         }
 
-        // 2. 多人游戏：加入等待中的、参数兼容的桌子
-        let multi = self
-            .registry
-            .get(game_type)
-            .is_some_and(|meta| meta.player_mode.is_multi());
-        if multi {
-            for session in &existing {
-                if session.game_type != game_type {
-                    continue;
+        if !seeded_admin {
+            let existing = self.session_list();
+
+            // 1. 断线重连：只认同类型、且未结束的对局
+            if let Some(token) = player_token.as_deref() {
+                for session in &existing {
+                    if session.game_type != game_type || self.is_finished(session).await {
+                        continue;
+                    }
+                    let engine = session.engine.lock().await;
+                    if engine.find_player_by_token(token).is_some() {
+                        drop(engine);
+                        return Ok(Arc::clone(session));
+                    }
                 }
-                let engine = session.engine.lock().await;
-                // 大厅态名由引擎自报，框架不写死 `"waiting"`——否则一个把大厅态
-                // 叫别的名字的新引擎永远匹配不上，每次匹配都开新局。
-                let waiting = engine.phase() == engine.waiting_phase() && !engine.is_finished();
-                drop(engine);
-                if waiting && compatible(&session.setup, &setup) {
-                    return Ok(Arc::clone(session));
+            }
+
+            // 2. 多人游戏：加入等待中的、参数兼容的桌子
+            let multi = self
+                .registry
+                .get(game_type)
+                .is_some_and(|meta| meta.player_mode.is_multi());
+            if multi {
+                for session in &existing {
+                    if session.game_type != game_type {
+                        continue;
+                    }
+                    let engine = session.engine.lock().await;
+                    // 大厅态名由引擎自报，框架不写死 `"waiting"`——否则一个把大厅态
+                    // 叫别的名字的新引擎永远匹配不上，每次匹配都开新局。
+                    let waiting = engine.phase() == engine.waiting_phase() && !engine.is_finished();
+                    drop(engine);
+                    if waiting && compatible(&session.setup, &setup) {
+                        return Ok(Arc::clone(session));
+                    }
                 }
             }
         }
