@@ -1684,17 +1684,20 @@ impl TexasHoldemEngine {
             .join("；")
     }
 
-    /// 提示词里的加注区间：没有普通加注空间时说明只能全下或只能跟注。
+    /// 提示词里的加注区间：没有普通加注空间时说明当前允许的动作。
     fn raise_range_text(&self, index: usize) -> String {
         let actions = self.legal_actions(index);
         let min_raise_to = self.min_raise_to();
         let max_raise_to = self.max_raise_to(index);
+        let to_call = self.to_call(index);
         if actions.contains(&"raise") {
             format!("{min_raise_to} 到 {max_raise_to}")
         } else if actions.contains(&"all_in") && max_raise_to > self.current_bet {
             format!("只能全下到 {max_raise_to}")
+        } else if to_call == 0 {
+            "没有加注空间，只能过牌或弃牌".to_owned()
         } else {
-            "没有加注空间，只能过牌、跟注或弃牌".to_owned()
+            "没有加注空间，只能跟注或弃牌".to_owned()
         }
     }
 
@@ -2648,10 +2651,7 @@ mod tests {
         assert_eq!(engine.legal_actions(0), vec!["fold", "check"]);
         let prompt = state(&mut engine, &players[0]).unwrap().prompt;
         assert!(prompt.contains("没有加注空间"), "{prompt}");
-        assert!(
-            prompt.contains("没有加注空间，只能过牌、跟注或弃牌"),
-            "{prompt}"
-        );
+        assert!(prompt.contains("没有加注空间，只能过牌或弃牌"), "{prompt}");
     }
 
     #[test]
@@ -2686,6 +2686,10 @@ mod tests {
         assert!(
             prompt.contains("没有加注空间"),
             "提示词不能推荐无人能跟的加注: {prompt}"
+        );
+        assert!(
+            prompt.contains("没有加注空间，只能跟注或弃牌"),
+            "欠注时不能提示过牌: {prompt}"
         );
         let error = raise_to(&mut engine, &players[1], 1010).unwrap_err();
         assert!(error.to_string().contains("不能加注"), "{error}");
