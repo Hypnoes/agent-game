@@ -35,7 +35,7 @@ Python 版在 003 之后已经没有已知缺陷：451 条测试全绿、覆盖�
 `TYPE_LABEL` 整张删除。
 
 **验收**：`http_contract.rs::tools_endpoint_carries_the_display_names`；
-admin 页面不含任何硬编码游戏名（`admin.rs::the_dashboard_ships_the_escape_helper` 旁）。
+admin 页面不含任何硬编码游戏名（`admin.rs::the_spectator_page_hardcodes_no_game_names_or_phases`）。
 
 ### D2 秘密信息靠构造，不靠剥离
 

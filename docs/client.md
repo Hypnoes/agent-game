@@ -287,23 +287,31 @@ REST 的**业务错误**（由 API handler 返回的）都是结构化的
 
 ---
 
-## 六、Admin（一般用不到）
+## 六、Admin（给人和运维看的）
 
-只在需要看秘密信息时用（比如排查"骰子到底发了什么"）。
+`/admin` 是观战大厅——左栏在播对局、右侧是选中那一局的桌面，只读。排查"骰子到底
+发了什么"这类秘密信息也在这里看。
 
 **五个**路由，鉴权方式**不统一**：
 
 | 端点 | 作用 | 凭证 |
 |---|---|---|
-| `GET /admin` | 管理页面（浏览器） | **可选**，见下 |
+| `GET /admin` | 观战大厅（浏览器，只读） | **可选**，见下 |
 | `GET /api/v1/admin/games` | 全部对局 + 秘密信息 | `x-admin-token` 头 |
 | `GET /api/v1/admin/games/{id}` | 单局详情 | `x-admin-token` 头 |
 | `POST /api/v1/admin/prompts/reload` | 重载提示词 | `x-admin-token` 头 |
 | `GET /api/v1/admin/ws` | 实时推送（WebSocket） | `?token=`（浏览器不能设自定义头） |
 
+列表信封除 `games` 外还带 `process_started_at`（进程启动时刻的 Unix 毫秒）：
+每局的 `created_at` 是**距进程启动的偏移**，加回这个锚点才是绝对时间。
+
 **`GET /admin` 是特例**：没有凭证也返回页面骨架（HTML 本身不含秘密），
 但只有带了正确的 `?token=` 或 `x-admin-token` 时才注入 `window.ADMIN_TOKEN`，
 页面才能拉到数据。没带或带错时，页面发起的 API 调用会 403。
+
+凭证一旦注入，页面就把它存进**本标签页**的 `sessionStorage`，并把 `token` 从
+地址栏抹掉（观战的链接是要发给别人的）。因此同一标签页里再打开不带 `?token=`
+的 `/admin` 仍能拉到数据——刷新不失效，换标签页就要重新带 token。
 
 token 由服务端启动时决定：设了 `AGENT_GAME_ADMIN_TOKEN` 就用它，没设则随机
 生成并打印在启动日志里。**没有"不配 token 就不校验"这个分支。**
