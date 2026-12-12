@@ -43,7 +43,7 @@ flowchart TB
 |---|---|---|
 | `agent-game-server-infra` | 预算、配置、错误、身份、等待原语、提示词、参数解析 | 无网络、无 axum |
 | `agent-game-server-domain` | 引擎协议、大厅匹配、会话生命周期、注册表、监督者 | infra |
-| `agent-game-server-core` | 具体规则（大话骰、猜数字） | domain + infra |
+| `agent-game-server-core` | 具体规则（德州扑克、大话骰、猜数字） | domain + infra |
 | `agent-game-server-mcp` | `rmcp::ServerHandler` 适配：工具定义 + 一次调用 | core + rmcp |
 | `agent-game-server-server` | axum app：REST + Admin + WS + `/mcp` 挂载 + 轮询 | core + mcp + axum |
 
@@ -151,7 +151,7 @@ pub trait GameEngine: std::fmt::Debug + Send {
     fn signal(&self) -> Arc<ChangeSignal>;            // 等待原语
     fn is_ready_for(&self, idx: usize) -> bool;       // 有默认值：单人游戏永不等待
     fn prompts(&self) -> &PromptStore;
-    // …还有 find_player_by_token / player_tokens / setup_params
+    // …还有 find_player_by_token / player_tokens / normalized_setup
 }
 ```
 
@@ -202,6 +202,7 @@ cargo mutants -p agent-game-server-core     # 变异测试
 |------|------|------|
 | 猜数字 | 单人 | 1-100 范围内猜目标数字 |
 | 大话骰 | 多人 | 吹牛/撒谎骰子，轮流叫数，1 百搭；3 人及以上时输一轮只掉一颗骰子，掉光才出局 |
+| 德州扑克 | 多人 | 无限注德州扑克，2-8 人；固定盲注 1/2，筹码面额 1/5/25；第一人用 `player_count` 与 `starting_stack_bb`（20-100 个大盲）定桌，盲注轮转、四个下注轮、边池结算、筹码淘汰，完成 50 手后按筹码判胜 |
 
 ## 管理后台
 
@@ -213,5 +214,5 @@ http://localhost:8800/admin?token=&lt;ADMIN_TOKEN&gt;
 - `WS /api/v1/admin/ws` 实时推送（只推"状态变了"，不含内容）
 - 全部需 `X-Admin-Token`；`/admin` 只在请求方已出示该 token 时才把它注入页面
 
-`target` / `all_dice` 这类秘密信息只能通过 `/api/v1/admin/*` 看到，
+`target` / `all_dice` / `seed` 这类秘密信息只能通过 `/api/v1/admin/*` 看到，
 `GET /api/v1/games/{id}` 只返回公开视图。

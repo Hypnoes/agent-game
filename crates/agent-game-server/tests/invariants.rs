@@ -330,8 +330,8 @@ async fn every_registered_game_declares_tools() {
         declared += meta.tools.len();
     }
     assert!(
-        declared >= 7,
-        "两个内置游戏共声明 7 个工具（猜数字 3 + 大话骰 4），实际 {declared}"
+        declared >= 10,
+        "三个内置游戏共声明 10 个工具（猜数字 3 + 大话骰 4 + 德州扑克 3），实际 {declared}"
     );
 }
 

@@ -21,7 +21,7 @@ use std::time::Instant;
 use serde_json::Value;
 
 use agent_game_server_infra::error::EngineError;
-use agent_game_server_infra::params::ActionParams;
+use agent_game_server_infra::params::{ActionParams, CreateParams};
 use agent_game_server_infra::prompt::{Ctx, PromptStore};
 use agent_game_server_infra::signal::ChangeSignal;
 
@@ -231,6 +231,25 @@ pub trait GameEngine: std::fmt::Debug + Send {
 
     /// 多人引擎的玩家 token 列表，交给 [`crate::identity`] 校验。
     fn player_tokens(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    /// 引擎实际采用的建桌参数，供大厅匹配使用。
+    ///
+    /// 默认 `None`：大厅沿用请求里的 `setup`。会补默认值的引擎返回 `Some`，
+    /// 大厅就用它替换 `Session.setup`。德州扑克写回物化后的 `player_count` 与
+    /// `starting_stack_bb`，不把派生的实际筹码写进匹配配置。这样“第一人定桌”
+    /// 的默认值会被物化，后来者传了不同的显式值就不会误并进这张桌。
+    fn normalized_setup(&self) -> Option<CreateParams> {
+        None
+    }
+
+    /// 显式指定会话的 `join` 请求是否与这张桌的实际配置冲突。
+    ///
+    /// 默认 `None`：没有可冲突的建桌参数。带桌参数的引擎在发现请求值与自身
+    /// 配置不一致时返回一段给调用方看的说明；调用方应拒绝该 `join`，让调用方
+    /// 改用不带参数的重连或另开一桌。
+    fn setup_conflict(&self, _params: &CreateParams) -> Option<String> {
         None
     }
 

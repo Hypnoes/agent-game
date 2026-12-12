@@ -136,14 +136,13 @@ jobs:
         # 为什么不用 `--test-workspace true`：那样每个变异体都要跑全部 527 条
         # 测试。实测 271 个变异体跑了 25 分钟还没完。
         #
-        # 成本现状：这三个 test-package 下实测 **271 变异体 / 40 分钟**
-        # （250 caught + 21 unviable，0 存活）。慢的原因不是测试条数，而是每个
-        # 变异体都要重编译 core 及依赖它的 mcp/server——单变异体 8.9 秒里绝大
-        # 部分是编译。
+        # 成本现状：这三个 test-package 下当前共 **874 变异体**（加入德州扑克前
+        # 是 271）。慢的原因不是测试条数，而是每个变异体都要重编译 core 及依赖
+        # 它的 mcp/server——单变异体约 9 秒里绝大部分是编译。
         #
-        # 40 分钟作为"只在本 job 跑、且 needs: test"的门槛是可接受的：它不阻塞
-        # 前两个 job，且只在测试全绿后才启动。想再快只能减少变异体（用
-        # `--in-diff` 只变异改动行，会漏掉未改动代码的回归）或拆 job 并行
+        # 这个 job 只在本 job 跑、且 needs: test，不阻塞前两个 job；规模增长后
+        # 的全量耗时仍在 GitHub 默认的 360 分钟上限内。想再快只能减少变异体
+        # （用 `--in-diff` 只变异改动行，会漏掉未改动代码的回归）或拆 job 并行
         # （需要 --shards，代价是可以并行的前提还没验证）。当前选可接受而非最优。
         #
         # infra / domain 暂不纳入：这两层的测试是从 core 整体搬过来的，还没做过
@@ -151,7 +150,8 @@ jobs:
         # 加进来会活 57 个，那是"新测试还没做完"，不该在纯结构重排的 PR 里
         # 顺带解决。
         #
-        # 本 job 没有 timeout-minutes，用 GitHub 默认的 360 分钟；40 分钟有充足余量。
+        # 本 job 没有 timeout-minutes，用 GitHub 默认的 360 分钟，规模增长后
+        # 余量仍然充足。
         run: |
           cargo mutants -p agent-game-server-core \
             --test-package agent-game-server-core \

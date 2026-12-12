@@ -65,7 +65,10 @@ async fn health_reports_version_and_games() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(body["games"], json!(["guess_number", "liars_dice"]));
+    assert_eq!(
+        body["games"],
+        json!(["guess_number", "liars_dice", "texas_holdem"])
+    );
 }
 
 #[tokio::test]
@@ -73,7 +76,7 @@ async fn tools_endpoint_carries_the_display_names() {
     let (status, body) = call(create_app(state()), "GET", "/api/v1/games/tools", None, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let games = body["games"].as_array().unwrap();
-    assert_eq!(games.len(), 2);
+    assert_eq!(games.len(), 3);
 
     // 展示名来自注册表，页面不再自己硬编码
     let names: Vec<&str> = games
@@ -82,6 +85,7 @@ async fn tools_endpoint_carries_the_display_names() {
         .collect();
     assert!(names.contains(&"猜数字"), "{names:?}");
     assert!(names.contains(&"大话骰"), "{names:?}");
+    assert!(names.contains(&"德州扑克"), "{names:?}");
 
     // 每个游戏的工具都以自己的机器键为前缀
     for game in games {
@@ -733,4 +737,309 @@ async fn a_positive_budget_actually_waits() {
         elapsed < std::time::Duration::from_secs(10),
         "等待必须被预算切断，实际 {elapsed:?}"
     );
+}
+
+// ═══════════════════════════════════════════
+// 德州扑克：REST 端到端
+// ═══════════════════════════════════════════
+
+#[tokio::test]
+async fn a_texas_join_rejects_removed_params_and_seed_over_rest() {
+    let app = create_app(state());
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/games/texas_holdem",
+        Some(r#"{"player_count": 2}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    for (payload, hint) in [
+        (
+            json!({"action": "join", "player_name": "A", "small_blind": 10}),
+            "small_blind",
+        ),
+        (
+            json!({"action": "join", "player_name": "A", "big_blind": 20}),
+            "big_blind",
+        ),
+        (
+            json!({"action": "join", "player_name": "A", "starting_stack": 1000}),
+            "starting_stack",
+        ),
+        (
+            json!({"action": "join", "player_name": "A", "hands_limit": 1}),
+            "hands_limit",
+        ),
+        (
+            json!({"action": "join", "player_name": "A", "seed": 1}),
+            "seed",
+        ),
+    ] {
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/games/{sid}/actions"),
+            Some(&payload.to_string()),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload} -> {body}");
+        assert_eq!(body["error"]["code"], "invalid_input", "{body}");
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains(hint),
+            "{payload} 的报错必须点名 {hint}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_admin_create_can_specify_a_seed_and_reads_it_as_a_string() {
+    let app = create_app(state());
+    let body = r#"{"player_count": 2, "starting_stack_bb": 20, "seed": 9007199254740993}"#;
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/games/texas_holdem",
+        Some(body),
+        &[("x-admin-token", ADMIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    let (status, detail) = call(
+        app.clone(),
+        "GET",
+        &format!("/api/v1/admin/games/{sid}"),
+        None,
+        &[("x-admin-token", ADMIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["state"]["seed"], "9007199254740993",
+        "seed 必须作为字符串输出，避免 JS 安全整数精度丢失"
+    );
+
+    // `seed: null` 等价于没有 seed，不能改变大厅匹配行为。
+    let (status, reused) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/games/texas_holdem",
+        Some(r#"{"player_count": 2, "starting_stack_bb": 20, "seed": null}"#),
+        &[("x-admin-token", ADMIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reused}");
+    assert_eq!(
+        reused["session_id"], sid,
+        "seed: null 不应强制新建，仍应复用参数兼容的等待桌"
+    );
+
+    // 没有 admin token 的普通建桌不能指定 seed。
+    let (status, body) = call(
+        app,
+        "POST",
+        "/api/v1/games/texas_holdem",
+        Some(r#"{"seed": 1}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("seed"));
+}
+
+#[tokio::test]
+async fn an_admin_seeded_create_skips_waiting_tables_and_can_replay() {
+    let app = create_app(state());
+    let create_seeded = |seed: u64| {
+        let app = app.clone();
+        async move {
+            let body = json!({
+                "player_count": 2,
+                "starting_stack_bb": 20,
+                "seed": seed,
+            });
+            let (status, created) = call(
+                app,
+                "POST",
+                "/api/v1/games/texas_holdem",
+                Some(&body.to_string()),
+                &[("x-admin-token", ADMIN)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{created}");
+            created["session_id"].as_str().unwrap().to_owned()
+        }
+    };
+
+    let first = create_seeded(1).await;
+    let second = create_seeded(2).await;
+    assert_ne!(first, second, "带 seed 的管理建桌不能复用等待桌");
+
+    let read_seed = |sid: String| {
+        let app = app.clone();
+        async move {
+            let (status, detail) = call(
+                app,
+                "GET",
+                &format!("/api/v1/admin/games/{sid}"),
+                None,
+                &[("x-admin-token", ADMIN)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{detail}");
+            detail["state"]["seed"].as_str().unwrap().to_owned()
+        }
+    };
+    assert_eq!(read_seed(first).await, "1");
+    assert_eq!(read_seed(second).await, "2");
+
+    // 同一个 seed 创建两局，走完全相同的 join 动作后底牌必须一致。
+    let replay_a = create_seeded(777).await;
+    let replay_b = create_seeded(777).await;
+    assert_ne!(replay_a, replay_b, "带 seed 的管理建桌必须每次新建");
+    for sid in [&replay_a, &replay_b] {
+        for name in ["Alice", "Bob"] {
+            let payload = json!({"action": "join", "player_name": name});
+            let (status, body) = call(
+                app.clone(),
+                "POST",
+                &format!("/api/v1/games/{sid}/actions"),
+                Some(&payload.to_string()),
+                &[],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
+    let holes = |sid: String| {
+        let app = app.clone();
+        async move {
+            let (status, detail) = call(
+                app,
+                "GET",
+                &format!("/api/v1/admin/games/{sid}"),
+                None,
+                &[("x-admin-token", ADMIN)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{detail}");
+            detail["state"]["hole_cards"].clone()
+        }
+    };
+    assert_eq!(
+        holes(replay_a).await,
+        holes(replay_b).await,
+        "同一个 seed + 同一动作序列必须复现同一底牌"
+    );
+}
+
+#[tokio::test]
+async fn a_texas_join_rejects_conflicting_table_params_over_rest() {
+    let app = create_app(state());
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/games/texas_holdem",
+        Some(r#"{"player_count": 2, "starting_stack_bb": 20}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    for payload in [
+        json!({"action": "join", "player_name": "A", "starting_stack_bb": 100}),
+        json!({"action": "join", "player_name": "A", "player_count": 3}),
+    ] {
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/games/{sid}/actions"),
+            Some(&payload.to_string()),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload} -> {body}");
+        assert_eq!(body["error"]["code"], "invalid_input", "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("另开一桌"),
+            "冲突参数必须提示另开一桌: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_texas_holdem_table_can_be_played_over_rest() {
+    let app = create_app(state());
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/games/texas_holdem",
+        Some(r#"{"player_count": 2}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    let mut tokens = Vec::new();
+    for name in ["Alice", "Bob"] {
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/games/{sid}/actions"),
+            Some(&json!({"action": "join", "player_name": name}).to_string()),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tokens.push(
+            body["private"]["player_token"]
+                .as_str()
+                .expect("join 必须返回 token")
+                .to_owned(),
+        );
+    }
+
+    // 翻牌前：Alice（庄家兼小盲）跟注，Bob（大盲）过牌后进入翻牌。
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        &format!("/api/v1/games/{sid}/actions"),
+        Some(&json!({"action": "call", "player_index": 0, "player_token": tokens[0]}).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        &format!("/api/v1/games/{sid}/actions"),
+        Some(&json!({"action": "check", "player_index": 1, "player_token": tokens[1]}).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["public"]["phase"], "flop");
+    assert_eq!(body["public"]["board"].as_array().unwrap().len(), 3);
+
+    // REST 与 MCP 共用同一份身份校验：缺 token 的动作必须拒绝。
+    let (status, body) = call(
+        app,
+        "POST",
+        &format!("/api/v1/games/{sid}/actions"),
+        Some(&json!({"action": "check", "player_index": 1}).to_string()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }

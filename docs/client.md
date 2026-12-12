@@ -63,6 +63,7 @@ toolCallTimeoutMs: 70000
 |---|---|
 | `guess_number` | `guess_number_start` / `guess_number_guess` / `guess_number_state` |
 | `liars_dice` | `liars_dice_join` / `liars_dice_state` / `liars_dice_bid` / `liars_dice_challenge` |
+| `texas_holdem` | `texas_holdem_join` / `texas_holdem_state` / `texas_holdem_action` |
 
 也可以直接问服务端要最新清单：
 
@@ -141,6 +142,37 @@ curl -s -X POST http://127.0.0.1:8800/api/v1/games/$SID/actions \
 
 > MCP 通道下**不用**这么麻烦：同一连接上服务端记住 `session_id`，
 > 工具返回值里直接带 `prompt`。需要精确控制时再用上面的 REST。
+
+### 德州扑克的动作
+
+`texas_holdem_action` 是唯一的动作入口，`action` 取 `fold` / `check` / `call` /
+`raise` / `all_in`。
+
+- `raise` 另需 `amount`，表示本轮投入总额（raise-to），不是增量。私有视图的
+  `min_raise_to` 与 `max_raise_to` 是目标额候选；其他玩家还能行动时，筹码不够
+  一次最小加注会出现 `max_raise_to < min_raise_to`，此时没有普通加注，只能
+  `all_in` 或跟注。
+- `legal_actions` 列出当前实际可用的动作；它才是可用动作的权威清单。短全下不重开
+  加注权时，已经行动过的玩家只能跟注或弃牌。
+- 只剩你能行动（对手都已全下）时没有加注空间，提示词写"没有加注空间"
+  （需要跟注时是"只能跟注或弃牌"，已抹平时是"只能过牌或弃牌"）：
+  `max_raise_to > current_bet` 时 `legal_actions` 只有 `fold` 与 `check`/`call`
+  （`to_call == 0` 时是 `check`，否则是 `call`）；`max_raise_to <= current_bet`
+  时还会给出 `all_in`（恰好跟满时与 `call` 等价，不足时按全下跟注结算）。多出的
+  筹码留在手里，不会进入池子。
+- 一手结束后立刻发下一手；筹码归零的玩家出局，只剩一名有筹码的玩家或完成
+  50 手时对局结束。
+- 盲注固定为小盲 1 / 大盲 2，筹码面额为 1 / 5 / 25。
+- 建桌只接受两个桌面参数：`player_count`（2–8）与 `starting_stack_bb`（20–100，
+  按大盲倍数计，实际筹码 = 该值 × 2）。第一人 `join` 时定桌并开启匹配；
+  后来者参数相同或不传参数时加入同一桌，参数不同则另开一桌。显式指定
+  `session_id` 的 `join` 若携带与目标桌冲突的参数会被 400 拒绝，而不是静默忽略。
+  服务端为每局随机生成 `seed`，普通建桌不接受客户端指定；带 `X-Admin-Token`
+  的建桌请求可以传 `seed`（u64）创建可复现对局，此时总是新建一局。管理端视图
+  以十进制字符串返回本局 seed，避免 JavaScript 安全整数精度丢失。
+- 牌面使用 Unicode 扑克牌字符（例如 `🂡`）；旧的 `As` / `Td` 只是兼容输入，
+  服务端返回的视图与提示词不会再用 ASCII 牌面。
+
 ### 请求形状
 
 ```bash
@@ -216,8 +248,10 @@ curl http://127.0.0.1:8800/api/v1/games/<session_id>/players/0 \
 
 ### 5. 工具参数名与动作参数名不一样
 
-MCP 工具的参数是动作参数的**平铺**，没有 `action` 字段（工具名已经说明动作）。
-REST 的 `/actions` 则要显式带 `"action": "..."`。
+MCP 工具的参数一般是动作参数的平铺，没有 `action` 字段（工具名已经说明动作）。
+例外是 `texas_holdem_action`：工具名只说明"执行一个动作"，动词放在参数 `action`
+里（`fold` / `check` / `call` / `raise` / `all_in`）。
+REST 的 `/actions` 则始终要显式带 `"action": "..."`。
 
 ---
 

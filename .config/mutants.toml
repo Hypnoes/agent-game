@@ -192,4 +192,30 @@ exclude_re = [
 # `http_contract.rs::timeout_zero_returns_immediately` 与
 # `a_positive_budget_actually_waits` 覆盖了 `>` 的两个可达方向。
 "replace > with >= in state_action",
+
+    # ── 德州扑克：退化守卫 ──
+
+    # `allow_call_only` 的 `seat.street_bet < current_bet` 改成 `<=`：短全下加注
+    # 刚把带入额抬到全场最高，除发起者外没有任何人的 `street_bet` 等于新的
+    # `current_bet`；发起者本人被 `index == actor` 跳过。两种写法在可达状态上同值。
+    "replace < with <= in TexasHoldemEngine::allow_call_only",
+
+    # `legal_actions` 的 `max_raise_to > current_bet` 改成 `>=`：两者在
+    # `max_raise_to == current_bet` 这一点相同——普通加注还要求
+    # `max_raise_to >= min_raise_to`，而 `min_raise_to > current_bet` 恒成立，
+    # 所以那一点上两个分支都不会列出 `raise`；`all_in` 由"跟注不足额"的
+    # `max_raise_to <= current_bet` 分支列出，同样不受影响。
+    # 用 `$` 锚定函数名，避免连带豁免 `legal_actions_text` 里的同名比较
+    # （那个变异会被 `a_raise_cannot_exceed_the_stack` 的提示词断言杀死）。
+    "replace > with >= in TexasHoldemEngine::legal_actions$",
+
+    # `advance_after_betting` 的 `actable >= 2 && pending.any()` 改成 `||`：
+    # `open_street` 刚把每个可行动玩家都置为 pending，所以只要 `actable >= 2`，
+    # pending 就必然非空；该合取在可达状态上等价于单看 `actable >= 2`。
+    "replace && with \\|\\| in TexasHoldemEngine::advance_after_betting",
+
+    # `advance_after_betting` 的 `board.len() < 5` 改成 `>`：三条街一共补 3 + 1 + 1
+    # 张牌，进入这段时公共牌最多缺三条街，循环结束时必然恰好 5 张。把 `<` 换成 `>`
+    # 只在"牌没发满"这个不可达状态上不同，所以是等价变异体。
+    "replace < with > in TexasHoldemEngine::advance_after_betting",
 ]
