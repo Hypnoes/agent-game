@@ -41,6 +41,8 @@ fn routes() -> axum::Router<AppState> {
         .route("/api/v1/games/{id}/actions", post(crate::games::act))
         .route("/api/v1/admin/games", get(crate::admin::list_games))
         .route("/api/v1/admin/games/{id}", get(crate::admin::game_detail))
+        .route("/api/v1/admin/replays", get(crate::admin::list_replays))
+        .route("/api/v1/admin/replays/{id}", get(crate::admin::get_replay))
         .route(
             "/api/v1/admin/prompts/reload",
             post(crate::admin::reload_prompts),

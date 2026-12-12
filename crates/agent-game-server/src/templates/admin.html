@@ -59,9 +59,10 @@
     .shell {
       display: grid;
       grid-template-columns: 300px minmax(0, 1fr);
-      grid-template-rows: auto minmax(0, 1fr);
+      grid-template-rows: auto auto minmax(0, 1fr);
       grid-template-areas:
         "top top"
+        "bar bar"
         "rail stage";
       height: 100vh;
       height: 100dvh;
@@ -145,6 +146,12 @@
       transition: color .15s, border-color .15s, background .15s;
     }
 
+    a.toggle {
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+    }
+
     .toggle:hover {
       color: var(--text);
       border-color: var(--dim);
@@ -213,6 +220,43 @@
       100% {
         transform: scale(1);
       }
+    }
+
+    /* ── 回放控制条 ──
+       只在回放模式出现。放在 topbar 与内容之间（而不是塞进舞台里）：
+       舞台上每播一帧都会重建，滑块会被反复销毁，拖动直接断掉。 */
+    .replay-bar {
+      grid-area: bar;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 8px 18px;
+      border-bottom: 1px solid var(--border);
+      background: #0a1017;
+    }
+
+    .replay-bar[hidden] {
+      display: none;
+    }
+
+    .replay-bar input[type='range'] {
+      flex: 1;
+      min-width: 120px;
+      accent-color: #58a6ff;
+      cursor: pointer;
+    }
+
+    .replay-time {
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      color: var(--muted);
+      min-width: 96px;
+      text-align: right;
+    }
+
+    .speeds {
+      display: flex;
+      gap: 4px;
     }
 
     /* ── 左栏 ── */
@@ -1055,9 +1099,10 @@
     @media (max-width:900px) {
       .shell {
         grid-template-columns: 1fr;
-        grid-template-rows: auto auto minmax(0, 1fr);
+        grid-template-rows: auto auto auto minmax(0, 1fr);
         grid-template-areas:
           "top"
+          "bar"
           "rail"
           "stage";
       }
@@ -1108,12 +1153,26 @@
           title="牌面与骰面是只有这里能看到的信息；转播或截图时关掉它">上帝视角</button>
         <button class="toggle on" id="toggle-follow" type="button" aria-pressed="true"
           title="新开一局时自动切过去">自动跟随</button>
+        <a class="toggle" id="open-replays" href="?replay=list"
+          title="看这台服务录下来的对局">回放</a>
         <span class="conn" id="conn"><span class="dot dead"></span><span id="conn-text">连接中</span></span>
       </div>
     </header>
 
+    <div class="replay-bar" id="replay-bar" hidden>
+      <button class="toggle" id="replay-toggle" type="button">播放</button>
+      <input id="replay-seek" type="range" min="0" max="0" step="50" value="0" aria-label="回放进度">
+      <span class="replay-time" id="replay-time">0:00 / 0:00</span>
+      <span class="speeds" id="replay-speeds">
+        <button class="toggle" type="button" data-speed="0.5">0.5×</button>
+        <button class="toggle on" type="button" data-speed="1">1×</button>
+        <button class="toggle" type="button" data-speed="2">2×</button>
+        <button class="toggle" type="button" data-speed="4">4×</button>
+      </span>
+    </div>
+
     <aside class="rail">
-      <div class="rail-head"><span>对局列表</span><span id="rail-count"></span></div>
+      <div class="rail-head"><span id="rail-title">对局列表</span><span id="rail-count"></span></div>
       <div class="rail-list" id="rail-list"></div>
     </aside>
 
@@ -1127,9 +1186,11 @@
     // 它不发任何写请求——`/api/v1/games/*/actions` 是 Agent 的入口，
     // 观战页面不应该抢这个能力（页面被截图、被贴进群里时尤其如此）。
     //
-    // 数据只来自一个接口：`GET /api/v1/admin/games` 已经带回每局的
-    // `state`（引擎的 admin 视图），所以舞台不需要再打 `/games/{id}`。
-    // 少一个接口就少一处"两边取到的不是同一份"的可能。
+    // 数据来自两个 GET 加一条 WS 连接：`/api/v1/admin/games`（带回每局的
+    // `state`，即引擎的 admin 视图）、`/api/v1/admin/ws`（只推"变了"这一个
+    // 信号）；回放模式换掉这两条，读 `/api/v1/admin/replays` 与其详情。
+    // 舞台从不单独去打 `/games/{id}`——列表已经带回同一份 `state`，少一个
+    // 接口就少一处"两边取到的不是同一份"的可能。
     //
     // 三条渲染约定：
     //
@@ -1146,6 +1207,7 @@
     const API = {
       games: '/api/v1/admin/games',
       ws: '/api/v1/admin/ws',
+      replays: '/api/v1/admin/replays',
     };
 
     // ── 凭证 ──
@@ -1193,16 +1255,40 @@
     // 看到的是你屏蔽掉的那一屏之外的东西。
     const params = new URLSearchParams(location.search);
     const linkedGame = params.get('game');
+    const replayId = params.get('replay');
 
     const view = {
       games: [],
       observed: new Map(),
       selected: linkedGame || null,
-      follow: !linkedGame,
+      follow: !linkedGame && !replayId,
       secrets: params.get('mask') !== '1',
       renderedSig: null,
       inFlight: false,
       reloadPending: false,
+      // 回放模式下左栏是录制列表
+      replays: [],
+      // 服务端是否开着录制：决定左栏空态说"没开录制"还是"还没录到东西"
+      recording: null,
+      // 上一次读录制列表的失败原因。留着而不是当场写进 DOM：`enterReplay` 在
+      // `loadReplayList` 之后还会走一遍 `applyReplayFrame` → `renderReplayRail`，
+      // 当场写的错误会被空态盖成"还没有录制"，403 就变成了"没录过"。
+      replayProblem: null,
+    };
+
+    // 左栏（录制列表）上次画出来的签名：播放时每帧都会重算，签名没变就不重画。
+    let renderedReplayRail = null;
+
+    // 播放器。`id == null` 表示实时模式——页面里所有"现在是几点"的判断都看它。
+    const player = {
+      id: null,
+      meta: null,
+      frames: [],
+      cursor: 0,
+      index: -1,
+      playing: false,
+      speed: 1,
+      timer: null,
     };
 
     // ── 转义 ──
@@ -1247,6 +1333,13 @@
     // `created_at` 是**本进程内的毫秒数**（距进程启动），不是 Unix 时间戳。
     // 锚点（进程启动的墙钟时刻）由服务端在列表信封里下发，见 `calibrateClock`。
     let processStartedAt = null;
+
+    // 回放模式下"现在"由播放游标决定，不是墙钟。所有读时间的地方都走这里：
+    // 直接用 `Date.now()` 的话，喂历史帧时"已经过"会显示成"录制到现在多久"。
+    function nowMs() {
+      if (player.id == null || player.meta == null) return Date.now();
+      return Number(player.meta.started_at_unix_ms || 0) + player.cursor;
+    }
 
     function wallClock(offsetMs) {
       if (offsetMs == null || processStartedAt == null) return null;
@@ -1548,6 +1641,10 @@
     }
 
     function renderRail() {
+      if (player.id != null) {
+        renderReplayRail();
+        return;
+      }
       const list = document.getElementById('rail-list');
       if (!view.games.length) {
         list.innerHTML = `<div class="rail-empty">还没有对局<br>让 Agent 连上来开一局</div>`;
@@ -1579,32 +1676,17 @@
       return view.games.find((game) => String(game.session_id ?? '') === view.selected) ?? null;
     }
 
-    // 把选中的局写回地址栏（`replaceState`，不产生历史记录）：
-    // 屏幕上的地址就是"这一桌"的链接，可以直接发给别人。遮挡状态也是链接的
-    // 一部分——否则你屏蔽了牌面截图发出去，别人点开链接看到的却是全开的。
-    // 地址栏里的 token 立刻抹掉，不等"第一次成功取数"。
+    // 地址栏是这一屏的链接：屏幕上的地址就能直接发给别人（`replaceState`，
+    // 不产生历史记录）。凭证不进它，遮挡状态进它；四个写回点共用这一段
+    // "改查询串 → 有变化才写"的逻辑，各自只描述差异。
     //
-    // 早期版本只在 `rememberSelection` 里删 token，而那条路径要求列表先拉成功；
-    // 403 / 断网时错误页就一直挂着一个可用的 admin 凭证在地址栏里，投屏即泄露。
-    function forgetTokenInUrl() {
-      const query = new URLSearchParams(location.search);
-      if (!query.has('token')) return;
-      query.delete('token');
-      const search = query.toString();
-      history.replaceState(null, '', search ? `${location.pathname}?${search}` : location.pathname);
-    }
-
-    function rememberSelection(sid) {
+    // 早期版本每个写回点各抄一份，加一个参数就要改三处；漏改的表现是地址栏
+    // 丢掉 `mask=1`，把录制里的底牌原样贴出去。
+    function writeQuery(mutate) {
       const query = new URLSearchParams(location.search);
       // 凭证不进可分享的链接：这条 URL 会被人贴进群里
       query.delete('token');
-      if (view.follow) {
-        // 跟随态**不写** `game=`：写了之后重新打开会把它当成"你选的那一桌"，
-        // 自动跟随从此再也回不来。想看某一桌就点它一下，那才是"钉住"。
-        query.delete('game');
-      } else if (sid != null) {
-        query.set('game', sid);
-      }
+      mutate(query);
       if (view.secrets) {
         query.delete('mask');
       } else {
@@ -1615,6 +1697,38 @@
       if (next !== `${location.pathname}${location.search}`) {
         history.replaceState(null, '', next);
       }
+    }
+
+    // 地址栏里的 token 立刻抹掉，不等"第一次成功取数"。
+    //
+    // 早期版本只在 `rememberSelection` 里删 token，而那条路径要求列表先拉成功；
+    // 403 / 断网时错误页就一直挂着一个可用的 admin 凭证在地址栏里，投屏即泄露。
+    function forgetTokenInUrl() {
+      if (!new URLSearchParams(location.search).has('token')) return;
+      writeQuery(() => {});
+    }
+
+    // 回放链接：`?replay=<id>`。切到哪一条也要进地址，否则能分享的还停在
+    // `?replay=list`。
+    function rememberReplayLink(id) {
+      if (id == null || id === 'list') return;
+      writeQuery((query) => {
+        query.delete('game');
+        query.set('replay', id);
+      });
+    }
+
+    function rememberSelection(sid) {
+      if (player.id != null) return;
+      writeQuery((query) => {
+        if (view.follow) {
+          // 跟随态**不写** `game=`：写了之后重新打开会把它当成"你选的那一桌"，
+          // 自动跟随从此再也回不来。想看某一桌就点它一下，那才是"钉住"。
+          query.delete('game');
+        } else if (sid != null) {
+          query.set('game', sid);
+        }
+      });
     }
 
     function stageHead(game) {
@@ -1628,7 +1742,7 @@
       if (startedAt != null) meta.push(`开局 ${formatClock(created)}`);
       if (startedAt != null && Number.isFinite(created)) {
         // 交给 `tick()` 更新：一局长考时页面没有新帧可画，但"已经过"仍在走。
-        meta.push(`<span data-elapsed="${startedAt.getTime()}">已经过 ${formatSpan(Date.now() - startedAt.getTime())}</span>`);
+        meta.push(`<span data-elapsed="${startedAt.getTime()}">已经过 ${formatSpan(nowMs() - startedAt.getTime())}</span>`);
       }
       const observed = view.observed.get(sid) ?? {};
       if (observed.changedAt != null) {
@@ -1992,6 +2106,23 @@
       return `<details class="raw"><summary>原始状态（引擎自己的 JSON）</summary><pre>${esc(text)}</pre></details>`;
     }
 
+    // 回放的空态。文案不复用实时那句"读不到对局列表"：回放里失败的是录制，
+    // 说成"对局列表"会把人送去查一个这屏根本没请求过的接口。
+    function renderReplayBlank(problem, title) {
+      if (!adminToken()) {
+        return `<div class="blank"><div class="big">这个页面还没有凭证</div>
+      <div>和实时页一样，回放也要 <code>?token=&lt;ADMIN_TOKEN&gt;</code> 才能读</div>
+      <div>token 在服务启动日志里，或由 <code>AGENT_GAME_ADMIN_TOKEN</code> 指定</div>
+      ${problem ? `<div class="problem">${esc(problem)}</div>` : ''}</div>`;
+      }
+      if (problem) {
+        return `<div class="blank"><div class="big">${esc(title ?? '读不到这条录制')}</div>
+      <div class="problem">${esc(problem)}</div></div>`;
+      }
+      return `<div class="blank"><div class="big">选一条录制</div>
+      <div>左栏是这台服务录下来的对局</div></div>`;
+    }
+
     // 舞台的空态：没有凭证 / 没有对局 / 读不到列表。
     //
     // 三种都要能出现。只写"暂无对局"会让 403 看起来像"还没有人开局"——
@@ -2038,6 +2169,19 @@
     function renderStage(force) {
       const stage = document.getElementById('stage');
       const game = selectedGame();
+      if (!game && player.id != null) {
+        // 回放里"没有选中的对局"只有两种情形：还没选具体一条（`?replay=list`），
+        // 或者录制读失败。落到实时那句"让 Agent 连上来开一局"会把真正的失败
+        // 原因盖掉，还指向一件无关的事。
+        if (player.id === 'list' || view.replayProblem != null) {
+          stage.innerHTML = renderReplayBlank(
+            view.replayProblem,
+            view.replayProblem == null ? undefined : '读取录制列表失败',
+          );
+        }
+        view.renderedSig = null;
+        return;
+      }
       if (!game) {
         stage.innerHTML = renderBlank();
         view.renderedSig = null;
@@ -2113,7 +2257,11 @@
       const live = games.filter((game) => !isFinished(game.state ?? {})).length;
       document.getElementById('count-live').textContent = String(live);
       document.getElementById('count-done').textContent = String(games.length - live);
-      document.getElementById('rail-count').textContent = `${games.length} 局`;
+      // 回放时左栏是录制列表，条数归 `loadReplayList` 管：这里的 `games` 只有
+      // 正在看的那一帧，拿它去写"1 局"会把列表条数盖掉。
+      if (player.id == null) {
+        document.getElementById('rail-count').textContent = `${games.length} 局`;
+      }
     }
 
     function pickDefault() {
@@ -2125,7 +2273,7 @@
 
     // 拿到一份列表之后：校准时钟 → 记录观测 → 排序 → 决定看哪一局 → 画。
     function applyGames(games, anchorMs) {
-      const now = Date.now();
+      const now = nowMs();
       calibrateClock(anchorMs);
       observe(games, now);
 
@@ -2179,7 +2327,7 @@
     //
     // 只改文本，不重绘：否则每秒重建一次 DOM，牌面会闪、选中会丢。
     function tick() {
-      const now = Date.now();
+      const now = nowMs();
       for (const node of document.querySelectorAll('[data-ago]')) {
         const at = Number(node.dataset.ago);
         if (!Number.isFinite(at)) continue;
@@ -2198,6 +2346,226 @@
       }
     }
 
+    // ── 回放 ──
+    //
+    // 回放不是另一套渲染：`applyGames` 已经是唯一入口，播放器只要按时间轴把
+    // 同一个信封喂进去，桌面、座位、事件流就与实时模式长得一模一样。
+    //
+    // 两处必须与实时区分：
+    // - **时钟**：`nowMs()` 返回虚拟时间，否则"已经过""N 秒前"显示的是
+    //   "录制到现在过了多久"。
+    // - **地址栏**：回放帧不该改写 `?game=`（那是"实时看这一桌"的链接）。
+
+    function replayDuration() {
+      if (!player.frames.length) return 0;
+      return Number(player.frames[player.frames.length - 1].t) || 0;
+    }
+
+    // 游标 → 帧下标：最后一个 `t <= cursor` 的帧。
+    //
+    // 边界：游标在第一帧之前返回 0，在最后一帧之后返回最后一帧——
+    // 播放器不该出现"没有帧可画"的空窗。
+    function frameIndexAt(frames, cursor) {
+      if (!frames.length) return -1;
+      let low = 0;
+      let high = frames.length - 1;
+      let found = 0;
+      const at = Number(cursor) || 0;
+      while (low <= high) {
+        const mid = (low + high) >> 1;
+        if (Number(frames[mid].t) <= at) {
+          found = mid;
+          low = mid + 1;
+        } else {
+          high = mid - 1;
+        }
+      }
+      return found;
+    }
+
+    function clockText(ms) {
+      const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+      const minutes = Math.floor(total / 60);
+      const seconds = total % 60;
+      return `${minutes}:${String(seconds).padStart(2, '0')}`;
+    }
+
+    function applyReplayFrame(force) {
+      if (!player.frames.length || player.meta == null) return;
+      const index = frameIndexAt(player.frames, player.cursor);
+      if (!force && index === player.index) return;
+      player.index = index;
+      const frame = player.frames[index];
+      // `created_at` 给 0：锚点是这一局的开局时刻，于是"已经过"正好等于游标。
+      applyGames(
+        [{
+          session_id: player.meta.session_id,
+          game_type: player.meta.game_type,
+          display_name: player.meta.display_name,
+          created_at: 0,
+          state: frame.state,
+        }],
+        Number(player.meta.started_at_unix_ms || 0),
+      );
+    }
+
+    function updateReplayBar() {
+      const bar = document.getElementById('replay-bar');
+      if (bar == null) return;
+      // 不在回放，或停在"录制列表"（还没选具体一条）时都不该出现控制条
+      const playable = player.id != null && player.frames.length > 0;
+      bar.hidden = !playable;
+      if (!playable) return;
+      const total = replayDuration();
+      const seek = document.getElementById('replay-seek');
+      seek.max = String(total);
+      seek.value = String(Math.min(player.cursor, total));
+      document.getElementById('replay-time').textContent =
+        `${clockText(player.cursor)} / ${clockText(total)}`;
+      const toggle = document.getElementById('replay-toggle');
+      toggle.textContent = player.playing ? '暂停' : '播放';
+      toggle.classList.toggle('on', player.playing);
+      for (const button of document.querySelectorAll('#replay-speeds [data-speed]')) {
+        button.classList.toggle('on', Number(button.dataset.speed) === player.speed);
+      }
+    }
+
+    function stepReplay() {
+      if (player.id == null || !player.playing) return;
+      const total = replayDuration();
+      player.cursor = Math.min(total, player.cursor + 100 * player.speed);
+      applyReplayFrame(false);
+      if (player.cursor >= total) player.playing = false;
+      updateReplayBar();
+    }
+
+    function startReplayClock() {
+      if (player.timer != null) return;
+      player.timer = setInterval(stepReplay, 100);
+    }
+
+    async function enterReplay(id) {
+      player.id = id;
+      player.playing = false;
+      player.cursor = 0;
+      player.index = -1;
+      player.frames = [];
+      player.meta = null;
+
+      // 顶栏的两个计数是"在播/已结束"，回放模式下没有意义
+      const stats = document.querySelector('.topbar-stats');
+      if (stats != null && stats.style != null) stats.style.display = 'none';
+      const title = document.getElementById('rail-title');
+      if (title != null) title.textContent = '录制列表';
+      // 回放没有实时连接可报告；"自动跟随"也没有意义（只有一局在放）
+      setConnection('replay', '回放中');
+      const follow = document.getElementById('toggle-follow');
+      if (follow != null && follow.style != null) follow.style.display = 'none';
+      const entry = document.getElementById('open-replays');
+      if (entry != null) entry.textContent = '返回实时';
+      syncToggles();
+
+      // `?replay=list`：进回放模式，但先不加载具体一条——实时页面的"回放"
+      // 入口用的就是这个。没有它，录制只能靠手工构造 id 才找得到。
+      if (id === 'list') {
+        await loadReplayList();
+        document.getElementById('stage').innerHTML = renderReplayBlank(
+          view.replayProblem,
+          '读取录制列表失败',
+        );
+        updateReplayBar();
+        return;
+      }
+
+      let body = null;
+      try {
+        body = await adminFetch(`${API.replays}/${encodeURIComponent(id)}`);
+      } catch (error) {
+        document.getElementById('stage').innerHTML = renderReplayBlank(error.message);
+        updateReplayBar();
+        return;
+      }
+      player.meta = body.meta ?? null;
+      player.frames = Array.isArray(body.frames) ? body.frames : [];
+      if (player.meta == null || !player.frames.length) {
+        document.getElementById('stage').innerHTML = renderReplayBlank('这条录制里没有帧');
+        updateReplayBar();
+        return;
+      }
+      await loadReplayList();
+      applyReplayFrame(true);
+      player.playing = true;
+      startReplayClock();
+      // 地址栏跟到这一条：观战页的既有约定是"屏幕上的地址就是这一屏的链接"，
+      // 否则从列表点进去之后，能分享的还停在 ?replay=list。
+      rememberReplayLink(id);
+      updateReplayBar();
+    }
+
+    async function loadReplayList() {
+      let problem = null;
+      try {
+        const body = await adminFetch(API.replays);
+        view.replays = Array.isArray(body.replays) ? body.replays : [];
+        view.recording = body.recording !== false;
+      } catch (error) {
+        // 403 / 断网不能显示成"还没录过"：那会让人去等一局打完，而不是去要 token
+        view.replays = [];
+        problem = error.message;
+      }
+      view.replayProblem = problem;
+      if (problem == null) {
+        const count = document.getElementById('rail-count');
+        if (count != null) count.textContent = `${view.replays.length} 条`;
+      }
+      // 失败与成功都交给同一个出口画：`enterReplay` 后面还会再触发一次，
+      // 两条路径必须画出同一结果。
+      renderReplayRail();
+    }
+
+    // 左栏在回放模式下换成录制列表：同一个位置回答同一个问题——"有什么可看"。
+    function renderReplayRail() {
+      const list = document.getElementById('rail-list');
+      // 播放时每帧都会走一遍 `applyGames` → `renderRail`。整块 innerHTML 重建会
+      // 把左栏的滚动位置与焦点一起冲掉，所以只在集合或选中项真变了时才画。
+      const signature = `${player.id}|${view.replayProblem ?? ''}|${view.replays.map((item) => `${item.id}:${item.frame_count}`).join(',')}`;
+      if (signature === renderedReplayRail) return;
+      renderedReplayRail = signature;
+      if (view.replayProblem != null) {
+        // 读失败了就只谈失败：此时 `view.replays` 是空的，但"空"不是事实。
+        list.innerHTML = `<div class="rail-error">读取录制列表失败<br><code>${esc(view.replayProblem)}</code></div>`;
+        return;
+      }
+      if (!view.replays.length) {
+        // 没开录制与开着但还没录到东西，是两件事：前者要改启动参数，
+        // 后者等一局打完就有了。
+        list.innerHTML = view.recording === false
+          ? `<div class="rail-empty">没开启录制<br>用 --record-dir 启动服务才会录</div>`
+          : `<div class="rail-empty">还没有录制<br>开一局之后这里会出现</div>`;
+        return;
+      }
+      list.innerHTML = view.replays.map((item) => `<div class="game-card${item.id === player.id ? ' active' : ''}"
+      data-replay="${esc(item.id)}" role="button" tabindex="0">
+      <div class="row1">
+        <span class="name">${esc(item.display_name ?? item.game_type ?? '?')}</span>
+        <span class="phase">${esc(item.frame_count)} 帧</span>
+      </div>
+      <div class="summary">${esc(clockText(item.duration_ms ?? 0))} · ${esc(item.game_type ?? '')}</div>
+    </div>`).join('');
+      for (const item of list.querySelectorAll('[data-replay]')) {
+        const open = () => {
+          if (item.dataset.replay !== player.id) enterReplay(item.dataset.replay);
+        };
+        item.addEventListener('click', open);
+        item.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            open();
+          }
+        });
+      }
+    }
+
     // ── 连接 ──
     //
     // 浏览器不能给 WebSocket 设自定义头，token 走查询参数；不匹配服务端返回 403。
@@ -2207,7 +2575,9 @@
 
     function setConnection(kind, text) {
       const dot = document.querySelector('#conn .dot');
-      dot.className = `dot ${kind === 'live' ? 'live' : kind === 'closed' ? 'warn' : 'dead'}`;
+      // live 绿、回放与断线黄、其余红
+      const tone = kind === 'live' ? 'live' : kind === 'closed' || kind === 'replay' ? 'warn' : 'dead';
+      dot.className = `dot ${tone}`;
       document.getElementById('conn-text').textContent = text;
     }
 
@@ -2274,12 +2644,29 @@
       const follow = document.getElementById('toggle-follow');
       follow.classList.toggle('on', view.follow);
       follow.setAttribute('aria-pressed', view.follow ? 'true' : 'false');
+
+      // 「回放 / 返回实时」这个链接也要带上当前的遮挡状态：否则在遮挡态点它，
+      // 新页面把 `mask=1` 丢了，录制里的牌面直接摊在屏幕上。
+      const entry = document.getElementById('open-replays');
+      if (entry != null) {
+        const parts = [];
+        if (player.id == null) parts.push('replay=list');
+        if (!view.secrets) parts.push('mask=1');
+        entry.setAttribute('href', parts.length ? `?${parts.join('&')}` : '?');
+      }
     }
 
     document.getElementById('toggle-secrets').addEventListener('click', () => {
       view.secrets = !view.secrets;
       syncToggles();
-      rememberSelection(view.selected);
+      // 两种模式各有一个地址写回：实时写 `?game=`，回放只改遮挡位。
+      // 走错分支，回放里的遮挡状态就只活在内存里——刷新回来是不遮挡的，
+      // 把地址贴出去，对方拿到的是摊开的底牌与骰面。
+      if (player.id != null) {
+        writeQuery(() => {});
+      } else {
+        rememberSelection(view.selected);
+      }
       renderStage(true);
     });
 
@@ -2294,8 +2681,42 @@
       renderStage(true);
     });
 
+    // 回放控制条的事件只绑一次：控件是静态骨架，不随帧重建。
+    // 塞进舞台里的话，每播一帧都会重建一次滑块，拖动会直接断掉。
+    document.getElementById('replay-toggle').addEventListener('click', () => {
+      if (player.id == null) return;
+      player.playing = !player.playing;
+      // 播完后再点「播放」：从头重播
+      if (player.playing && player.cursor >= replayDuration()) player.cursor = 0;
+      updateReplayBar();
+    });
+
+    // 拖动进度条：把游标搬到指定毫秒，画面跟着换到那一帧。
+    // 抽成函数是因为它是一条验收项（"进度条可用"），而监听器本身在桩里点不到。
+    function seekTo(ms) {
+      if (player.id == null) return;
+      player.cursor = Number(ms) || 0;
+      applyReplayFrame(false);
+      updateReplayBar();
+    }
+
+    document.getElementById('replay-seek').addEventListener('input', (event) => {
+      // 拖动时先停下：播放定时器每 100ms 推进游标、顺手把滑块的值写回去，
+      // 会和手指抢同一个位置——松手之前画面一直在自己往前跑。
+      player.playing = false;
+      seekTo(event.target.value);
+    });
+
+    for (const button of document.querySelectorAll('#replay-speeds [data-speed]')) {
+      button.addEventListener('click', () => {
+        player.speed = Number(button.dataset.speed) || 1;
+        updateReplayBar();
+      });
+    }
+
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) refresh();
+      // 回放模式的画面由播放游标决定，回到标签页不该去拉实时列表
+      if (!document.hidden && player.id == null) refresh();
     });
 
     // 开关的初始状态也要同步：`?mask=1` 打开的页面如果按钮还是"已开启"的
@@ -2306,8 +2727,13 @@
     rememberToken();
     forgetTokenInUrl();
     setInterval(tick, 1000);
-    refresh();
-    connect();
+    if (replayId) {
+      // 回放：只读录制文件，不碰 `/games`、不连 `WS`
+      enterReplay(replayId);
+    } else {
+      refresh();
+      connect();
+    }
   </script>
 </body>
 

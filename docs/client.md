@@ -289,16 +289,18 @@ REST 的**业务错误**（由 API handler 返回的）都是结构化的
 
 ## 六、Admin（给人和运维看的）
 
-`/admin` 是观战大厅——左栏在播对局、右侧是选中那一局的桌面，只读。排查"骰子到底
-发了什么"这类秘密信息也在这里看。
+`/admin` 是观战大厅——左栏是正在进行的对局（回放模式下换成录制列表）、右侧是
+选中那一局的桌面，只读。排查"骰子到底发了什么"这类秘密信息也在这里看。
 
-**五个**路由，鉴权方式**不统一**：
+七个路由，鉴权方式不统一：
 
 | 端点 | 作用 | 凭证 |
 |---|---|---|
 | `GET /admin` | 观战大厅（浏览器，只读） | **可选**，见下 |
 | `GET /api/v1/admin/games` | 全部对局 + 秘密信息 | `x-admin-token` 头 |
 | `GET /api/v1/admin/games/{id}` | 单局详情 | `x-admin-token` 头 |
+| `GET /api/v1/admin/replays` | 录制列表 | `x-admin-token` 头 |
+| `GET /api/v1/admin/replays/{id}` | 一条录制的 meta 与帧 | `x-admin-token` 头 |
 | `POST /api/v1/admin/prompts/reload` | 重载提示词 | `x-admin-token` 头 |
 | `GET /api/v1/admin/ws` | 实时推送（WebSocket） | `?token=`（浏览器不能设自定义头） |
 
@@ -315,3 +317,38 @@ REST 的**业务错误**（由 API handler 返回的）都是结构化的
 
 token 由服务端启动时决定：设了 `AGENT_GAME_ADMIN_TOKEN` 就用它，没设则随机
 生成并打印在启动日志里。**没有"不配 token 就不校验"这个分支。**
+
+### 回放
+
+服务端用 `--record-dir <dir>` 启动后，每局写一个 `<session_id>.jsonl`。首行是 meta，
+以 `kind: "meta"` 标识：
+
+```json
+{"kind":"meta","session_id":"455844bb","game_type":"texas_holdem","display_name":"德州扑克","started_at_unix_ms":1797085514123}
+```
+
+之后每行一帧：`{"t":1500,"seq":2,"state":{...}}`。`seq` 是该帧在本局内的序号，
+从 1 递增；`t` 是距本局开局的毫秒；`state` 是那一刻含秘密的状态快照。要得到某一帧
+的墙钟时间，用 `started_at_unix_ms + t`。录制中的文件末行可能是半行，按行解析时
+跳过它即可（服务端读取时同样跳过坏行）。
+
+两个端点：
+
+- `GET /api/v1/admin/replays` 返回 `{recording, replays: [...]}`，每一项是
+  `{id, game_type, display_name, started_at_unix_ms, frame_count, duration_ms}`，
+  其中 `duration_ms` 是末帧的 `t`。列表按开局时刻倒序。没开录制时
+  `recording: false`、列表为空；读不出或超限的条目会被跳过。
+- `GET /api/v1/admin/replays/{id}` 返回 `{meta, frames}`：`meta` 是首行的内容，
+  `frames` 是帧的数组。`id` 只接受字母数字与 `-`/`_`、最长 64 字符，其余一律拒绝
+  ——它会被拼进文件路径。失败按这个顺序返回：
+
+  - 没开录制 → 404
+  - `id` 不合法 → 400
+  - 文件不存在 → 404
+  - 文件不是录制，或超过 32 MB → 400
+  - 读盘失败 → 500
+
+用浏览器打开 `/admin?replay=<id>` 播放：`<id>` 是列表条目里的 `id`，即文件名去掉
+`.jsonl`。`/admin?replay=list` 只打开录制列表。
+
+录制文件里是全部秘密，不要把它们所在目录当作静态文件目录对外发布。

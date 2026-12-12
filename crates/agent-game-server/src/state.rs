@@ -8,7 +8,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
 use agent_game_server_core::games::{GuessNumberEngine, LiarsDiceEngine, TexasHoldemEngine};
 use agent_game_server_core::{Config, GameManager, GameMeta, PlayerMode, Registry, VERSION};
@@ -59,7 +58,11 @@ pub struct AppState {
     pub admin_token: Arc<String>,
     pub broadcast: Arc<AdminBroadcast>,
     pub prompt_dir: Option<Arc<PathBuf>>,
-    pub started_at: Instant,
+    /// 录制器。`None` 表示不录制（默认）——往磁盘写文件不该是默认行为。
+    ///
+    /// 目录只从它这里读：`AppState` 再存一份 `PathBuf` 就有了两个真相，
+    /// 测试里能造出"列表说有录制、其实没有写入者"的状态。
+    pub recorder: Option<Arc<crate::recorder::Recorder>>,
 }
 
 impl AppState {
@@ -73,7 +76,7 @@ impl AppState {
             admin_token: Arc::new(admin_token),
             broadcast: Arc::new(AdminBroadcast::new()),
             prompt_dir: None,
-            started_at: Instant::now(),
+            recorder: None,
         }
     }
 
@@ -105,6 +108,12 @@ impl AppState {
         expected.ct_eq(actual).into()
     }
 
+    /// 录制目录；没开录制时为 `None`。
+    #[must_use]
+    pub fn record_dir(&self) -> Option<&std::path::Path> {
+        self.recorder.as_ref().map(|recorder| recorder.dir())
+    }
+
     /// 当前 session 数量。
     #[must_use]
     pub fn session_count(&self) -> usize {
@@ -113,19 +122,12 @@ impl AppState {
 
     /// 进程启动时刻的墙钟毫秒（Unix 纪元）。
     ///
-    /// `Instant` 只能算差值——快照里的 `created_at` 就是这种偏移（由
-    /// `GameManager::started` 度量，与本字段同一个进程起点）。观战页要把偏移
-    /// 加回**绝对时间**才能显示"开局 18:22:41"，所以这里给出锚点：现在减去
-    /// 已经过的时长。
-    ///
-    /// 不用页面自己"拿最新一局的 `created_at` 反推"：那等于假设最新那一局刚刚
-    /// 开局，于是每刷新一次锚点就往后挪，屏幕上所有开局时间跟着漂。
+    /// 直接转发 manager 的那一份：快照里的 `created_at` 是相对 **manager 起点**
+    /// 的偏移，锚点必须来自同一个 `Instant`。两边各算一次会差出一个构造间隔，
+    /// 页面看不出来，录制的 meta 却会被当成另一条时间轴。
     #[must_use]
     pub fn started_at_unix_ms(&self) -> u128 {
-        let elapsed = self.started_at.elapsed();
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |now| now.saturating_sub(elapsed).as_millis())
+        self.manager.started_at_unix_ms()
     }
 }
 

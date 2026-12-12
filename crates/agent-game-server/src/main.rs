@@ -31,6 +31,12 @@ pub struct Cli {
     #[arg(long)]
     pub prompt_dir: Option<PathBuf>,
 
+    /// 录制目录：开启后每局一个 `<session_id>.jsonl`，供观战回放读取。
+    ///
+    /// 不传就不录。往磁盘写文件不该是默认行为：对局一多，写盘量会随时间增长。
+    #[arg(long)]
+    pub record_dir: Option<PathBuf>,
+
     /// 等待预算（秒）：一次 state 调用最多挂起多久。
     #[arg(long, default_value_t = agent_game_server_core::config::DEFAULT_BLOCK_BUDGET_SECS)]
     pub block_budget: f64,
@@ -114,6 +120,34 @@ fn random_token() -> String {
     token
 }
 
+/// 按 `--record-dir` 建录制器，并把它同时挂到 `state`（供回放端点读目录）与
+/// 返回值（供轮询任务写帧）上。
+///
+/// 抽成函数是为了可测：`--prompt-dir` 曾经就是个空操作——参数解析了、存进
+/// `AppState` 了，却从没连到引擎；没有一条用例走过这条链，谁也不知道。
+///
+/// `dir` 为 `None`（没传 `--record-dir`）就是不录制，返回 `None` 且 `state`
+/// 保持原样。目录建不出来时同样返回 `None`，只记一条警告、不向上报错：
+/// 录制是旁观功能，磁盘问题不该让对局服务起不来。
+#[must_use]
+pub fn wire_recorder(
+    state: &mut AppState,
+    dir: Option<&std::path::Path>,
+) -> Option<std::sync::Arc<agent_game_server_server::recorder::Recorder>> {
+    let dir = dir?;
+    match agent_game_server_server::recorder::Recorder::open(dir) {
+        Ok(recorder) => {
+            let recorder = std::sync::Arc::new(recorder);
+            state.recorder = Some(std::sync::Arc::clone(&recorder));
+            Some(recorder)
+        }
+        Err(error) => {
+            tracing::warn!(%error, dir = %dir.display(), "录制目录不可用，本次不录制");
+            None
+        }
+    }
+}
+
 /// 启动横幅。token 必须出现在这里。
 #[must_use]
 pub fn banner(addr: &SocketAddr, token: &str, generated: bool) -> String {
@@ -164,6 +198,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         agent_game_server_server::state::set_prompt_dir(&mut state, dir.clone());
     }
 
+    let recorder = wire_recorder(&mut state, cli.record_dir.as_deref());
+
     print!("{}", banner(&addr, &token, generated));
 
     // 轮询任务：唯一的周期超时结算点
@@ -171,6 +207,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::sync::Arc::clone(&state.manager),
         std::sync::Arc::clone(&state.broadcast),
         config.poll_interval,
+        recorder,
     );
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -190,6 +227,73 @@ mod tests {
         assert!((cli.block_budget - 55.0).abs() < f64::EPSILON);
         assert_eq!(cli.turn_timeout, 60);
         assert!(cli.prompt_dir.is_none());
+        assert!(cli.record_dir.is_none(), "默认不录制");
+    }
+
+    #[tokio::test]
+    async fn record_dir_actually_wires_the_recorder_into_the_poller() {
+        // 这条从 `wire_recorder` 走到磁盘：把目录交给它，再让轮询抓一轮，
+        // 断言磁盘上真的出现 `<session_id>.jsonl`。参数解析本身由
+        // `the_record_dir_flag_parses_to_the_documented_name` 单独钉住，
+        // 两条合起来才覆盖 `--record-dir` 的全部环节。
+        //
+        // 只测零件是不够的：`--prompt-dir` 就曾经"参数解析了、存进状态了、
+        // 但谁也没用"，而每一块零件单独看都是对的。
+        let dir = std::env::temp_dir().join("agent-game-main-wire");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = AppState::with_defaults("t".to_owned());
+        let recorder = wire_recorder(&mut state, Some(&dir)).expect("应当建出录制器");
+        assert!(
+            state.recorder.is_some(),
+            "state 也要挂上，回放端点靠它读目录"
+        );
+        assert_eq!(state.record_dir(), Some(dir.as_path()));
+
+        state
+            .manager
+            .create(
+                "guess_number",
+                agent_game_server_core::CreateParams::default(),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        let broadcast =
+            std::sync::Arc::new(agent_game_server_server::broadcast::AdminBroadcast::new());
+        poller::refresh_once(&state.manager, &broadcast, Some(recorder.as_ref())).await;
+
+        let rows = agent_game_server_server::recorder::list_recordings(&dir, 1 << 20);
+        assert_eq!(rows.len(), 1, "跑完一轮轮询，磁盘上应当有一个录制文件");
+        assert_eq!(rows[0]["frame_count"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_record_dir_means_no_recorder() {
+        let mut state = AppState::with_defaults("t".to_owned());
+        assert!(wire_recorder(&mut state, None).is_none());
+        assert!(state.recorder.is_none(), "默认不录制");
+        assert!(state.record_dir().is_none());
+    }
+
+    #[test]
+    fn an_unusable_record_dir_warns_instead_of_failing_startup() {
+        // "目录建不出来只警告"写进了函数文档，就必须有边界用例：把路径指到一个
+        // 普通文件上（`create_dir_all` 必然失败）。若哪天把 `Err` 改成向上传播，
+        // 服务会因为一块坏磁盘起不来，而这条会先红。
+        let file = std::env::temp_dir().join("agent-game-record-dir-is-a-file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let mut state = AppState::with_defaults("t".to_owned());
+        let recorder = wire_recorder(&mut state, Some(&file));
+        assert!(
+            recorder.is_none(),
+            "建不出录制目录时应当降级成不录制，而不是 panic 或报错"
+        );
+        assert!(
+            state.recorder.is_none() && state.record_dir().is_none(),
+            "降级要连 state 一起干净：否则回放端点会去读一个不存在的目录"
+        );
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
@@ -273,5 +377,16 @@ mod tests {
         assert_eq!(config.turn_timeout, std::time::Duration::from_secs(90));
         // 两条时间轴仍然保持"判负晚于等待"的关系
         assert!(config.turn_timeout > config.block_budget);
+    }
+
+    #[test]
+    fn the_record_dir_flag_parses_to_the_documented_name() {
+        // 长名写错（`--record`、`--records`）时 clap 会直接报错，但没人跑过这条
+        // 就等于没人知道参数名对不对——而参数名是唯一的使用界面。
+        let cli = Cli::parse_from(["agent-game-server", "--record-dir", "D:/tmp/replays"]).unwrap();
+        assert_eq!(
+            cli.record_dir.as_deref(),
+            Some(std::path::Path::new("D:/tmp/replays"))
+        );
     }
 }

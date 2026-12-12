@@ -69,6 +69,8 @@ cargo 在循环依赖检查处直接失败。这条约束尝试过用字符串�
 | `GET /api/v1/games/{id}/players/{idx}` | 玩家视角；多人游戏需 `X-Player-Token` 头；立即返回 |
 | `GET /api/v1/admin/games` | 对局列表，每局带 `state`（含秘密；需 `X-Admin-Token`） |
 | `GET /api/v1/admin/games/{id}` | 单局详情（同样含秘密，留给脚本与人工排查） |
+| `GET /api/v1/admin/replays` | 录制列表（需 `X-Admin-Token`；没开录制时 `recording: false`） |
+| `GET /api/v1/admin/replays/{id}` | 一条录制的 meta 与全部帧（需 `X-Admin-Token`） |
 | `POST /api/v1/admin/prompts/reload` | 提示词热重载 |
 | `GET /admin?token=` | 观战大厅；只在已出示正确 token 时注入 `window.ADMIN_TOKEN` |
 | `WS /api/v1/admin/ws?token=` | 实时推送；浏览器不能设自定义头，token 走查询参数 |
@@ -90,6 +92,9 @@ cargo run --release
 
 # 自定义端口与时限
 cargo run --release -- --port 9000 --block-budget 30 --turn-timeout 45
+
+# 开启观战录制（每局一个 <session_id>.jsonl，供回放读取）
+cargo run --release -- --record-dir ./replays
 ```
 
 启动时会打印 admin token（未设置 `AGENT_GAME_ADMIN_TOKEN` 时为本次运行随机生成）：
@@ -218,19 +223,41 @@ token**——凭证留在页面内存与会话存储里，对方需要自己的 
   字符串数组只报名）、`board` 是数组就有公共牌、`hole_cards` / `all_dice` 是秘密
   牌面、`action_log` / `call_history` / `guesses` 是事件流。新引擎接进来零改动就
   能显示，认不出的字段进页面底部的"原始状态"
-- **只读**：页面不发任何写请求（`/actions` 是 Agent 的入口），只调
-  `GET /api/v1/admin/games` 与 `WS /api/v1/admin/ws`
+- **只读**：页面不发任何写请求（`/actions` 是 Agent 的入口）。实时模式调
+  `GET /api/v1/admin/games` 与 `WS /api/v1/admin/ws`；回放模式调
+  `GET /api/v1/admin/replays` 与 `GET /api/v1/admin/replays/{id}`
 - 「上帝视角」开关：关掉后底牌、骰面、目标值与原始状态一并遮挡（转播 / 截图时用），
   座位仍显示牌背张数——张数是桌面公开信息，牌面不是。公共牌与上一手的摊牌不遮：
   那是引擎已经放进 `public_view` 的数据，观众本来就看得到
 - 实时：WebSocket 推送"状态变了"这个信号，页面再拉一次全量；断线自动退回 3 秒轮询
 
-其余 admin 端点：
-
-- `GET /api/v1/admin/games/{id}` 单局详情（页面不用它——列表信封已带 `state`，
-  它留给脚本与人工排查）
-- `POST /api/v1/admin/prompts/reload` 提示词热重载
-- 全部需 `X-Admin-Token`；`/admin` 只在请求方已出示该 token 时才把它注入页面
+`GET /admin` 的凭证是可选的：带对 `?token=` 或 `X-Admin-Token` 才注入
+`window.ADMIN_TOKEN`，否则只返回页面骨架。
 
 `target` / `all_dice` / `seed` 这类秘密信息只能通过 `/api/v1/admin/*` 看到，
 `GET /api/v1/games/{id}` 只返回公开视图。
+
+### 回放
+
+回放要求服务端用 `--record-dir <dir>` 启动；要播放，还需要至少录过一局。
+
+观战大厅右上角的「回放」按钮（或直接打开 `/admin?replay=list`）进录制列表，点一条
+即开始播放；也可以把某一局的链接直接发出去：`/admin?replay=<id>`，其中 `<id>` 是
+录制文件名去掉 `.jsonl`。播放时顶部有播放 / 暂停 / 倍速 / 进度条，"已经过 N 秒"与
+"N 秒前有动作"跟随播放进度。舞台与实时模式是同一套渲染，「上帝视角」的遮挡在回放
+里同样生效。
+
+录制文件是一行 meta 加若干帧：
+
+```
+{"kind":"meta","session_id":"455844bb","game_type":"texas_holdem","display_name":"德州扑克","started_at_unix_ms":1797085514123}
+{"t":187,"seq":1,"state":{...}}
+{"t":1500,"seq":2,"state":{...}}
+```
+
+首行以 `kind: "meta"` 标识，`started_at_unix_ms` 是该局开局的绝对时刻。之后每帧
+带 `seq`（本局内的序号，从 1 递增）、`t`（距本局开局的毫秒）与 `state`（那一刻含
+秘密的状态快照）；`started_at_unix_ms + t` 得到那一帧的墙钟时间。
+
+录制目录里是全部秘密（底牌、骰面、`target`、`seed`），不要把它当作静态文件目录
+对外发布。

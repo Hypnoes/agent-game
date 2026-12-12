@@ -4,8 +4,9 @@
 //! 强制 `X-Admin-Token`。Admin token 在启动时解析一次：有
 //! `AGENT_GAME_ADMIN_TOKEN` 就用它，没有就随机生成，绝不退化成"不设 token 就不校验"。
 //!
-//! `/admin` 返回的页面是**只读**观战台：它只调列表接口与推送通道，不发任何写
-//! 请求——`/api/v1/games/{id}/actions` 是 Agent 的入口，观战的一端不该握有它。
+//! `/admin` 返回的页面是**只读**观战台：实时模式调列表接口与推送通道，回放模式
+//! 换成两条录制接口；两种模式都不发任何写请求——`/api/v1/games/{id}/actions`
+//! 是 Agent 的入口，观战的一端不该握有它。
 
 use std::sync::Arc;
 
@@ -24,6 +25,13 @@ use crate::state::AppState;
 
 /// 观战大厅页面（编译期内置）。
 const DASHBOARD: &str = include_str!("templates/admin.html");
+
+/// 单个录制文件的读取上限。
+///
+/// 录制是给复盘用的，不是给日志归档用的：读一个几百 MB 的文件只会把服务卡住。
+/// 上限**按单个文件**算（一局一个文件），32 MB 对一局来说绰绰有余——
+/// 德州每帧约 2 KB，五十手的整局也就几百帧。
+const MAX_REPLAY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 从请求头取 admin token。
 ///
@@ -92,6 +100,70 @@ pub async fn game_detail(
         "display_name": session.display_name,
         "state": view,
     })))
+}
+
+/// `GET /api/v1/admin/replays` —— 录制列表。
+///
+/// 没开录制（`--record-dir` 未传）时返回空列表加 `recording: false`，
+/// 不是 404：页面要能区分"没录"与"这条不存在"。
+pub async fn list_replays(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers)?;
+    let dir = state.record_dir().map(std::path::Path::to_path_buf);
+    // 读盘与逐行解析是同步的：留在 async 里会占住一个 tokio worker，而这个
+    // worker 同时还要服务对局请求。搬到阻塞线程池，观战把磁盘读满也不拖累对局。
+    let scanning = dir.clone();
+    let rows = match scanning {
+        Some(dir) => tokio::task::spawn_blocking(move || {
+            crate::recorder::list_recordings(&dir, MAX_REPLAY_BYTES)
+        })
+        .await
+        .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(Json(json!({
+        "recording": dir.is_some(),
+        "replays": rows,
+    })))
+}
+
+/// `GET /api/v1/admin/replays/{id}` —— 一条录制的 meta 与全部帧。
+///
+/// `id` 直接来自 URL，拼路径前过 [`crate::recorder::replay_id_is_valid`]：
+/// 录制文件里是全部秘密（底牌、骰面、`seed`），一个 `../` 就能读到进程能读的
+/// 任何文件。
+pub async fn get_replay(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&state, &headers)?;
+    let Some(dir) = state.record_dir() else {
+        return Err(ApiError::not_found("没有开启录制"));
+    };
+    if !crate::recorder::replay_id_is_valid(&id) {
+        return Err(ApiError::invalid("非法的录制 id"));
+    }
+    // 与列表同理：读一个 32 MB 的录制不该占着 async worker。
+    let owned = dir.to_path_buf();
+    let wanted = id.clone();
+    let (meta, frames) = tokio::task::spawn_blocking(move || {
+        crate::recorder::read_replay(&owned, &wanted, MAX_REPLAY_BYTES)
+    })
+    .await
+    .unwrap_or_else(|error| Err(std::io::Error::other(format!("读取任务失败: {error}"))))
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => ApiError::not_found("录制不存在"),
+        // 输入问题（超上限、不是录制文件）是 400；读不出来是服务端的
+        // 错，报成 `invalid_input` 会让运维去查请求而不是查磁盘。
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => {
+            ApiError::invalid(error.to_string())
+        }
+        _ => ApiError::internal(format!("读取录制失败: {error}")),
+    })?;
+    Ok(Json(json!({ "meta": meta, "frames": frames })))
 }
 
 /// `POST /api/v1/admin/prompts/reload`
@@ -287,8 +359,9 @@ mod tests {
         // 页面不伸手：它会被投到大屏上、被截图贴进群里，一个误触就是替别人
         // 走了一步（那种 bug 在观战现场无法解释，也撤不回来）。
         //
-        // 只允许两个 GET：列表（带 state）与推送信号。详情接口不读——列表
-        // 已经带回同一份 `state`，多打一个接口只会多一处"两边不一致"。
+        // 数据面只有两个 GET 加一条 WS：对局列表（带 state）、推送信号；
+        // 回放模式换成录制列表与录制详情。舞台不读 `/games/{id}`——列表已经
+        // 带回同一份 `state`，多打一个接口只会多一处"两边不一致"。
         let code = code();
         for forbidden in [
             "/actions",
@@ -303,12 +376,13 @@ mod tests {
                 "观战页面不该出现 {forbidden}——它没有写操作"
             );
         }
-        // 黑名单只能证明"没写这些"，证明不了"只读两个接口"。这里正向钉住
+        // 黑名单只能证明"没写这些"，证明不了"只读这几个接口"。这里正向钉住
         // 端点数：新增一个接口必须同时改这条断言，而那是一次有意识的决定。
+        // 3 = 列表 + 推送 + 录制（`/replays`，详情由它拼 `/{id}`）。
         let endpoints = code.matches("'/api/").count() + code.matches("\"/api/").count();
         assert_eq!(
-            endpoints, 2,
-            "观战页面只该有两个接口字面量（列表 + 推送），实际：{code}"
+            endpoints, 3,
+            "观战页面只该有三个接口字面量（列表 + 推送 + 录制），实际：{code}"
         );
     }
 
