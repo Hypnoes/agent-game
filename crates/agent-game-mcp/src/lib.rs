@@ -11,11 +11,20 @@
 //! 身份约束（与 Python 版同一条）：对局归属由 `player_token` 决定，
 //! `Mcp-Session-Id` 只是连接级缓存键。同一个 token 无论从哪条 MCP 连接进来，
 //! 都必须回到它原来所在的对局。
+//!
+//! 单人游戏这一层**替引擎签发并转交**身份：<game>_start 的新一局由这里生成一个
+//! `player_token`、写进创建参数，再把真实 token 回填进返回文本；之后的
+//! `guess` / `state` 带它就按 token 寻址。原因见 [`SinglePlayerBinding`]。
+
+// `execute` 与 `run_action` 逐条处理传输层规则（寻址 → 身份 → 等待），
+// 拆开反而看不清顺序；AGENTS.md 第 5 条要求的顺序就写在这一段里。
+#![allow(clippy::too_many_lines)]
 
 // `list_tools` 必须 `async`（trait 签名要求返回 Future），工具表本身不需要 await。
 pub mod tools;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -25,6 +34,7 @@ use agent_game_server_core::wait::wait_for;
 use agent_game_server_core::{
     ActionParams, CreateParams, EngineError, GameManager, Session, SessionNotFound,
 };
+use rand::RngExt as _;
 use rmcp::ErrorData;
 use rmcp::ServerHandler;
 use rmcp::model::{
@@ -46,6 +56,15 @@ const FALLBACK_SESSION_KEY: &str = "__no_http_session__";
 /// 调用会先建出一个空大厅再失败。
 const STARTING_ACTIONS: &[&str] = &["start", "join"];
 
+/// 建桌时会被剥掉的传输层专用参数。它们不属于创建参数。
+const TRANSPORT_KEYS: [&str; 2] = ["session_id", "timeout"];
+
+/// 签发单人局 token 的随机字节数。
+///
+/// 6 字节 ≈ 48 位熵，与多人局 `join` 签发的 12 位十六进制同一量级：这个 token
+/// 防的是"拿着别处的身份去读写这一局"，不是密码学秘密。
+const SINGLE_PLAYER_TOKEN_BYTES: usize = 6;
+
 /// `mcp-session-id → {game_type: session_id}`。
 ///
 /// 仅作连接级缓存；它描述连接，不描述玩家。容量有上限。
@@ -57,6 +76,8 @@ const STARTING_ACTIONS: &[&str] = &["start", "join"];
 #[derive(Debug)]
 pub struct SessionCache {
     inner: Mutex<Vec<(String, HashMap<String, String>)>>,
+    /// 传输层替单人局签发的 `(session_id, token)`，按插入顺序淘汰。
+    single_player: Mutex<Vec<(String, String)>>,
     cap: usize,
 }
 
@@ -65,6 +86,7 @@ impl SessionCache {
     pub fn new(cap: usize) -> Self {
         Self {
             inner: Mutex::new(Vec::new()),
+            single_player: Mutex::new(Vec::new()),
             cap: cap.max(1),
         }
     }
@@ -126,6 +148,52 @@ impl SessionCache {
         }
     }
 
+    /// 记住传输层替某个单人局签发的 token。
+    ///
+    /// 与连接缓存**分开存**，因为两者语义不同：`start` 会清掉本连接里这款游戏的
+    /// 缓存（"再开一局"），但旧对局若还在跑，它的 token 仍然有效。容量与连接
+    /// 缓存同一个上限；对局被回收之后，这份记录自然用不上。
+    pub fn remember_single_player_token(&self, session_id: &str, token: &str) {
+        let Ok(mut entries) = self.single_player.lock() else {
+            return;
+        };
+        if let Some(index) = entries
+            .iter()
+            .position(|(existing, _)| existing == session_id)
+        {
+            entries.remove(index);
+        }
+        entries.push((session_id.to_owned(), token.to_owned()));
+        while entries.len() > self.cap {
+            entries.remove(0);
+        }
+    }
+
+    /// 取某个单人局签发出去的 token。
+    ///
+    /// token 属于**对局**，不属于连接，所以这里只按 `session_id` 查。
+    pub fn single_player_token(&self, session_id: &str) -> Option<String> {
+        let entries = self.single_player.lock().ok()?;
+        entries
+            .iter()
+            .rev()
+            .find(|(existing, _)| existing == session_id)
+            .map(|(_, token)| token.clone())
+    }
+
+    /// 反过来查：这个 token 是哪个单人局签发出去的。
+    ///
+    /// 无状态客户端只带着 token 回来，它既没有连接缓存、引擎那边也查不到
+    /// （单人引擎不暴露玩家列表）。这张表是唯一能把 token 换成对局的依据。
+    pub fn session_of_single_player_token(&self, token: &str) -> Option<String> {
+        let entries = self.single_player.lock().ok()?;
+        entries
+            .iter()
+            .rev()
+            .find(|(_, existing)| existing == token)
+            .map(|(session_id, _)| session_id.clone())
+    }
+
     /// 当前追踪的连接数（测试用）。
     #[must_use]
     pub fn tracked(&self) -> usize {
@@ -135,6 +203,9 @@ impl SessionCache {
     /// 清空（测试用）。
     pub fn clear(&self) {
         if let Ok(mut entries) = self.inner.lock() {
+            entries.clear();
+        }
+        if let Ok(mut entries) = self.single_player.lock() {
             entries.clear();
         }
     }
@@ -237,13 +308,28 @@ impl AgentGameServer {
             self.cache.forget(session_key, game_type);
         }
 
+        // 这款游戏是不是单人模式？读注册元数据，不构造引擎——与 `tools.rs` 同一条规矩。
+        let is_single = !registry
+            .get(game_type)
+            .is_some_and(|meta| meta.player_mode.is_multi());
+
         let mut session_id = explicit_session_id.clone();
         if session_id.is_none()
             && !starting
             && let Some(token) = player_token.as_deref()
         {
-            // 身份优先：同一 player_token 永远回到它所在的对局，而不是各连接各开一局
+            // 身份优先：同一 player_token 永远回到它所在的对局，而不是各连接各开一局。
+            // 单人局也走这条——它是"无状态客户端"能继续自己那一局的唯一依据。
             session_id = self.find_active_session(game_type, token).await;
+        }
+        // 单人引擎在 `find_player_by_token` 上按约定返回 `None`（它不暴露玩家
+        // 列表），所以上面那条查不到。换一种问法：这个 token 是不是某个单人局
+        // 签发出去的那一个。
+        if session_id.is_none()
+            && !starting
+            && let Some(token) = player_token.as_deref()
+        {
+            session_id = self.cache.session_of_single_player_token(token);
         }
 
         if session_id.is_none() {
@@ -282,6 +368,19 @@ impl AgentGameServer {
             ));
         }
 
+        // 单人局带了 token 却没对上任何活动对局：那是别的对局的身份（或拼错了），
+        // 不能退化成"按缓存开一局新的"。多人局不走这里——`join` 带陌生 token
+        // 是合法的"新玩家入场"。
+        if is_single
+            && !starting
+            && engine_session.is_none()
+            && player_token
+                .as_deref()
+                .is_some_and(|token| !token.is_empty())
+        {
+            return Err(EngineError::TokenMismatch);
+        }
+
         let Some(session) = engine_session else {
             if !STARTING_ACTIONS.contains(&action.as_str()) {
                 return Err(EngineError::invalid(
@@ -293,21 +392,43 @@ impl AgentGameServer {
             // 曾经只带 `player_token`，于是 `player_count=3` 被丢掉：桌子按默认值 2
             // 建出来，第三个玩家去匹配时又按 3 去比，永远匹配不上——he 会拿到一张
             // 全新的桌子，前面两人打的那局与他无关。
-            //
-            // 传输层专用的键（`session_id`、`timeout`）不属于创建参数，必须剥掉；
-            // 其余一律透传，由引擎自己决定认识哪些。
             let mut params = args.raw.clone();
-            for transport_only in ["session_id", "timeout"] {
+            for transport_only in TRANSPORT_KEYS {
                 params.remove(transport_only);
             }
+            // 单人局的 token 由服务端签发，调用方带来的那个不参与建局：
+            // 身份是服务端发的，不是调用方自报的。
+            let issued_token = if is_single && starting {
+                let token = new_token();
+                params.insert("player_token".to_owned(), Value::String(token.clone()));
+                Some(token)
+            } else {
+                None
+            };
             let created = self
                 .manager
                 .create(game_type, CreateParams::new(params), Instant::now())
                 .await
                 .map_err(EngineError::invalid)?;
             self.cache.put(session_key, game_type, &created.id);
-            // 新建的对局立刻执行动作（join / start），而不是只返回它的 id
-            return self.run_action(&created, &action, args).await;
+            if let Some(token) = issued_token.as_deref() {
+                self.cache.remember_single_player_token(&created.id, token);
+            }
+            // 新建的对局立刻执行动作（join / start），而不是只返回它的 id。
+            // 刚签发的 token 就是这一局的期望身份，与 `start` 自带的持久化判断
+            // 一致：这里必须把它当作绑定，否则"开局 → 同请求内执行动作"这一步
+            // 会绕过身份校验。
+            let issued_binding = match issued_token.as_deref() {
+                Some(token) => SinglePlayerBinding(Some(vec![token.to_owned()])),
+                None => SinglePlayerBinding::none(),
+            };
+            let view = self
+                .run_action(&created, &action, args, &issued_binding)
+                .await?;
+            return match issued_token {
+                Some(token) => Ok(Self::bind_single_player(&view, tool_name, &token)),
+                None => Ok(view),
+            };
         };
 
         // 显式 session_id 指到了另一款游戏的对局：拒绝，避免把它缓存成这种游戏
@@ -339,6 +460,24 @@ impl AgentGameServer {
             }
         }
 
+        // 单人局也要走统一的身份校验（AGENTS.md 第 4 条：校验只住在一份实现里）。
+        //
+        // 单人引擎在 `player_tokens()` 上返回 `None`，`check_player_identity`
+        // 遇到 `None` 是"直接放行"。所以这里把**服务端签发的那一个** token 作为
+        // 期望值递进去——判断逻辑仍是同一份，不是另写一套。
+        //
+        // 两个来源，缺一不可：
+        // - 引擎自己认（`player_tokens()`），或
+        // - 传输层签发时记下的 `(session_id → token)`。
+        //
+        // 后者必须查：单人局**没有 `join`**，也就没有"客户端自己带来 token"的
+        // 时机；换一条连接进来时，引擎那边根本看不到这个 token。
+        let bounds = if is_single {
+            SinglePlayerBinding::of(&session, &self.cache).await
+        } else {
+            SinglePlayerBinding::none()
+        };
+
         // 显式指定会话 + 无 token 等于按索引直取别人的对局。
         let multi = session.engine.lock().await.player_mode().is_multi();
         if explicit_session_id.is_some() && player_token.is_none() && multi {
@@ -348,16 +487,40 @@ impl AgentGameServer {
             ));
         }
 
+        // 单人局：调用方没带 token 时，用这一局签发的那一个补上。
+        //
+        // 为什么是"补上"而不是"要求带上"：单人局没有任何"发放身份"的时机——
+        // 它没有 `join`，客户端第一次见到 token 就是开局提示词，而发生在开局
+        // 之前的调用（老用法、`state` 探路）本来就不带它。不带 = 沿用本局身份，
+        // 带了就必须对得上（`带错` 在上面的寻址阶段已经被拒；显式 `session_id`
+        // 下带错在这一层的 `check_identity` 里被拒）。
+        //
+        // 多人局不走这条：那里"没带 token"本身就是错误。
+        let mut args = args;
+        if bounds.as_slice().is_some() && args.player_token()?.is_none_or(str::is_empty) {
+            let issued = bounds.as_slice().and_then(|tokens| tokens.first());
+            if let Some(token) = issued {
+                args.raw
+                    .insert("player_token".to_owned(), Value::String(token.clone()));
+            }
+        }
+
         self.cache.put(session_key, game_type, &session.id);
-        self.run_action(&session, &action, args).await
+        self.run_action(&session, &action, args, &bounds).await
     }
 
     /// 在一次已定位到对局的会话上执行动作。
+    ///
+    /// `bound` 是传输层**替引擎绑定**的玩家身份。多人局的引擎自己认 token
+    /// （`player_tokens()` 给出列表），绑定为空；单人局的引擎不暴露玩家列表，
+    /// 身份只存在于传输层，所以由这里把签发出去的 token 送进同一份
+    /// [`check_player_identity`]。
     async fn run_action(
         &self,
         session: &Arc<Session>,
         action: &str,
         mut args: ActionParams,
+        bound: &SinglePlayerBinding,
     ) -> Result<String, EngineError> {
         let timeout = args.raw.remove("timeout");
         let player_index = args.player_index()?;
@@ -375,9 +538,7 @@ impl AgentGameServer {
 
             let (signal, ready) = {
                 let engine = session.engine.lock().await;
-                if let Some(tokens) = engine.player_tokens() {
-                    check_player_identity(Some(&tokens), player_index, player_token.as_deref())?;
-                }
+                Self::check_identity(bound, &engine, player_index, player_token.as_deref())?;
                 // 取一次信号就放锁：等待期间不能持有引擎锁
                 (engine.signal(), player_index.unwrap_or(0))
             };
@@ -396,6 +557,39 @@ impl AgentGameServer {
         // 而不是让进程或整条 MCP 连接去死。
         let view = self.manager.act(session, action, args).await?;
         Ok(view.prompt)
+    }
+
+    /// 统一身份校验的**唯一**调用点。
+    ///
+    /// 期望值有两种来源，判断只有一个：
+    /// - 传输层替单人局绑定了一份（`bound`）：直接用它。
+    /// - 否则问引擎要（`player_tokens()`）：多人局走这条，单人局没绑定也走这条。
+    ///
+    /// 多人局里调用方省略 `player_index` 会被判成"缺少 player_index"——那里
+    /// 省略等于按 0 号取状态，必须拒绝。单人局只有一个玩家，身份由 token 证明，
+    /// 省略即 0 号；显式给了非 0 的索引说明调用方以为这里有多名玩家，照样拒绝。
+    ///
+    /// # Errors
+    /// 身份不匹配、索引越界或缺失。
+    fn check_identity(
+        bound: &SinglePlayerBinding,
+        engine: &agent_game_server_core::BoxedEngine,
+        player_index: Option<usize>,
+        player_token: Option<&str>,
+    ) -> Result<(), EngineError> {
+        match bound.as_slice() {
+            Some(tokens) => {
+                let index = match player_index {
+                    None | Some(0) => Some(0),
+                    Some(index) => return Err(EngineError::NotFound(index.to_string())),
+                };
+                check_player_identity(Some(tokens), index, player_token)
+            }
+            None => match engine.player_tokens() {
+                Some(tokens) => check_player_identity(Some(&tokens), player_index, player_token),
+                None => Ok(()),
+            },
+        }
     }
 
     /// 在所有该类型的活动对局中按 `player_token` 查找。
@@ -444,6 +638,76 @@ impl AgentGameServer {
             });
         format!("{game_type} 还没有对局：请先调用 {game_type}_{entry}，再调用 {game_type}_{action}")
     }
+
+    /// 把服务端签发的单人局 token 交给调用方。
+    ///
+    /// 单人局没有 `join` 那种天然的"发放身份"时机，所以信封直接附在开局提示词
+    /// 后面。Agent 下一轮带着它，就能从任何连接（包括不发 `initialize`、不带
+    /// `Mcp-Session-Id` 的无状态连接）回到这一局。
+    fn bind_single_player(prompt: &str, tool_name: &str, token: &str) -> String {
+        format!(
+            "{prompt}\n\n\
+             🔑 player_token: {token}\n\
+             继续这一局时请带上 player_token: {token}——身份来自 token，不来自连接。\n\
+             （要重开一局，再调用 {tool_name}，它会签发新 token。）"
+        )
+    }
+}
+
+/// 单人局在传输层被绑定的身份。
+///
+/// 单人局的引擎故意把自己呈现成"没有玩家列表"（`player_tokens()` 返回 `None`），
+/// 那条分支在 `check_player_identity` 里是"直接放行"（见 `infra/identity.rs`）。
+/// 可这次的缺陷正说明：**连接也不能证明身份**——无状态客户端根本没有连接。
+/// 于是传输层替它握住签发出去的 token，再用同一份 `check_player_identity` 校验。
+///
+/// 类型本身表达"有 / 没有"，而不是用 `Option<Vec<String>>::None` 兼表
+/// "多人局"与"单人局没绑定"两种不同的意思。
+#[derive(Debug, Clone, Default)]
+struct SinglePlayerBinding(Option<Vec<String>>);
+
+impl SinglePlayerBinding {
+    /// 多人局：身份交给引擎自己声明的 token 列表。
+    fn none() -> Self {
+        Self(None)
+    }
+
+    /// 从已建好的对局里读出它的身份凭证。
+    ///
+    /// 先问引擎（`player_tokens()`）：引擎若自己认 token，直接用它。引擎若选择
+    /// 不暴露玩家列表，就看传输层签发时记下的那一份——签发是这里做的，而
+    /// `Session::setup` 在入库前就把 `player_token` 剥掉了（它不参与"同一张桌子"
+    /// 的匹配比较），所以传输层是唯一还记得它的地方。
+    async fn of(session: &Arc<Session>, cache: &SessionCache) -> Self {
+        let tokens = session.engine.lock().await.player_tokens();
+        match tokens {
+            Some(tokens) => Self(Some(tokens)),
+            None => Self(
+                cache
+                    .single_player_token(&session.id)
+                    .map(|token| vec![token]),
+            ),
+        }
+    }
+
+    fn as_slice(&self) -> Option<&[String]> {
+        self.0.as_deref()
+    }
+}
+
+/// 签发一个单人局的 `player_token`。
+///
+/// 12 位十六进制（48 位熵），与多人局 `join` 签发的 token 同形：它防的是
+/// "拿别处的身份来读写这一局"，不是密码学秘密。
+fn new_token() -> String {
+    let mut rng = rand::rng();
+    let mut token = String::with_capacity(SINGLE_PLAYER_TOKEN_BYTES * 2);
+    for _ in 0..SINGLE_PLAYER_TOKEN_BYTES {
+        let byte: u8 = rng.random_range(0..=255u8);
+        // 写进 String 不会失败，忽略返回值即可
+        let _ = write!(token, "{byte:02x}");
+    }
+    token
 }
 
 /// 把引擎错误翻译成 MCP 的返回文本。

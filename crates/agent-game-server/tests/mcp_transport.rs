@@ -139,6 +139,51 @@ impl Server {
         (is_error, content)
     }
 
+    /// 一次**不带** `Mcp-Session-Id` 的 `tools/call`，模拟 modern 无状态客户端。
+    ///
+    /// 按 2026-07-28 的 wire 形状带上 per-request `_meta` 与
+    /// `Mcp-Protocol-Version` / `Mcp-Method` / `Mcp-Name` 头；若缺这些头，
+    /// rmcp 会先以 `-32020` 拒绝，测试就测不到缓存这一层。
+    async fn stateless_call(&self, tool: &str, arguments: Value) -> (bool, String) {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": tool,
+                "arguments": arguments,
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientInfo": {"name": "dsh-mcp-client", "version": "0.0.1"},
+                    "io.modelcontextprotocol/method": "tools/call",
+                },
+            },
+        });
+        let response = Self::client()
+            .post(format!("{}/mcp", self.base))
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", tool)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "无状态 tools/call 的传输层必须成功");
+
+        let text = response.text().await.unwrap();
+        let envelope = parse_first_message(&text).expect("响应体里应有 JSON-RPC 消息");
+        let result = &envelope["result"];
+        let is_error = result["isError"].as_bool().unwrap_or(false);
+        let content = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        (is_error, content)
+    }
+
     async fn list_tools(&self, session: &str) -> Vec<Value> {
         let body = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}});
         let response = Self::client()
@@ -351,6 +396,57 @@ async fn the_same_token_returns_to_the_same_game_across_connections() {
         server.state.manager.len(),
         1,
         "同一 token 必须回到原对局，而不是各开一局"
+    );
+}
+
+/// **无状态模式下单人对局不能丢。**
+///
+/// 这条用例复现了一个真实缺陷，触发条件不是"重连"，而是**协议版本协商**：
+///
+/// 1. DSH 的 MCP 客户端用 `versionNegotiation: { mode: "auto" }`（插件硬编码，
+///    配置里改不了），connect 时先发一个 `server/discover` 探测；
+/// 2. 服务端的 `supportedVersions` 里列出了 `2026-07-28`，落在客户端认的
+///    modern 集合内，于是客户端判定为 **modern**，走无状态路径：**不发
+///    `initialize`、不拿 `Mcp-Session-Id`**；
+/// 3. 服务端的连接级缓存按 `Mcp-Session-Id` 记账。没有这个头时
+///    `session_key_of()` 回落到同一个常量键 `__no_http_session__`，而
+///    `STARTING_ACTIONS` 里的 `start` 分支会先 `cache.forget()` 再建局——
+///    于是**每一次 `guess_number_start` 都会把上一次的缓存抹掉**，
+///    同一个无头连接上的 `guess` 永远找不到刚建的那一局。
+///
+/// 观测到的症状：agent 反复 `start`（每次都成功、每次都在后台新建一局），
+/// 而 `guess` / `state` 永远回「还没有对局」。
+///
+/// 单人游戏没有 `player_token` 可作身份回落，只能靠这个缓存，所以必现；
+/// 多人游戏有 token 兜底，不受影响。
+///
+/// 这里的客户端形状按实测复刻：discover → 无 session 头的连续 `tools/call`。
+#[tokio::test]
+async fn a_single_player_game_survives_a_stateless_client() {
+    let server = Server::start().await;
+
+    // 第一步：开局（无 Mcp-Session-Id 头，模拟 modern 无状态客户端）
+    let (error, text) = server.stateless_call("guess_number_start", json!({})).await;
+    assert!(!error, "{text}");
+    let started = server.state.manager.len();
+    assert_eq!(started, 1, "开局必须建出一局");
+
+    // 第二步：同一条无头连接上继续猜 —— 必须落在刚建的那一局上
+    let (error, text) = server
+        .stateless_call("guess_number_guess", json!({"number": 50}))
+        .await;
+    assert!(
+        !error,
+        "同一个无状态客户端必须能继续玩它自己刚开的单人局，实际拿到: {text}"
+    );
+
+    let (error, text) = server.stateless_call("guess_number_state", json!({})).await;
+    assert!(!error, "{text}");
+
+    assert_eq!(
+        server.state.manager.len(),
+        started,
+        "后续调用不该悄悄再开一局"
     );
 }
 

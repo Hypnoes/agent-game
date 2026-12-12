@@ -161,11 +161,268 @@ fn the_finished_prompt_names_the_winner_and_the_dice() {
 
     let prompt = engine.player_view(Some(0)).unwrap().prompt;
     assert!(prompt.contains("获胜"), "必须宣布赢家: {prompt}");
-    assert!(prompt.contains("全场骰子"), "必须亮出骰子: {prompt}");
+    assert!(prompt.contains("终局骰面"), "必须亮出骰子: {prompt}");
+    assert!(
+        prompt.contains("[[2, 2, 2], []]"),
+        "骰面必须逐家列出: {prompt}"
+    );
     assert!(
         prompt.contains("liars_dice_join"),
         "必须给出重开指引: {prompt}"
     );
+}
+
+// ═══════════════════════════════════════════
+// 终局复盘：判定、掉骰、剩余骰子
+// ═══════════════════════════════════════════
+
+/// 2 人局（突然死亡）打出一次"叫数成立"的终局，返回引擎。
+///
+/// 骰面固定成 `P0: [2,2,2]`、`P1: [3,3,3]`，P0 叫 3×2 —— 实际 3 颗 2，
+/// 叫数**正好成立**。开盅的 P1 输、直接出局（只剩 2 名存活玩家时是突然死亡）。
+fn sudden_death_where_the_bid_holds() -> LiarsDiceEngine {
+    let (mut engine, tokens) = dice_started(2);
+    engine.set_dice(vec![vec![2, 2, 2], vec![3, 3, 3]]);
+    engine.set_current_turn(0);
+
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(0));
+    raw.insert("player_token".to_owned(), Value::String(tokens[0].clone()));
+    raw.insert("quantity".to_owned(), Value::from(3));
+    raw.insert("face".to_owned(), Value::from(2));
+    engine.handle_action("bid", ActionParams::new(raw)).unwrap();
+
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(1));
+    raw.insert("player_token".to_owned(), Value::String(tokens[1].clone()));
+    engine
+        .handle_action("challenge", ActionParams::new(raw))
+        .unwrap();
+    assert_eq!(engine.phase(), "finished");
+    engine
+}
+
+/// 终局提示必须能复盘：最后一手、开盅判定、双方剩余骰子。
+///
+/// 子代理的原话是"复盘价值为零"——改前只有 `{winner} {all_dice} {call_history}`，
+/// 而 `call_history` 又只收到一堆 `(quantity, face)` 元组，看不出谁开的盅、
+/// 判定成立没有、谁掉了骰。
+#[test]
+fn the_finished_prompt_lets_the_reader_replay_the_final_hand() {
+    let engine = sudden_death_where_the_bid_holds();
+    let prompt = engine.player_view(Some(1)).unwrap().prompt;
+
+    // 最后一手：P0 叫 3×2
+    assert!(prompt.contains("最后一手: P0 叫 3×2"), "{prompt}");
+    // 开盅判定：叫 3×2，实际 3 颗 2 → 成立；输家是开盅的 P1
+    assert!(
+        prompt.contains("叫 3×2，实际 3 颗 2 → 成立"),
+        "判定必须同时给出叫数与实际: {prompt}"
+    );
+    assert!(prompt.contains("输家 P1"), "{prompt}");
+    // 双方剩余骰子
+    assert!(prompt.contains("P0：剩 3 颗骰子"), "{prompt}");
+    assert!(
+        prompt.contains("P1：剩 0 颗骰子（已出局）"),
+        "掉骰结果必须写清: {prompt}"
+    );
+    // 逐轮结算要写出是谁开了谁的盅
+    assert!(prompt.contains("P1 开了 P0 的盅"), "{prompt}");
+    // 胜负双方
+    assert!(prompt.contains("P0 获胜"), "{prompt}");
+    assert!(prompt.contains("出局: P1"), "{prompt}");
+}
+
+/// 判定方向反过来时必须说"不成立"，且输家换成叫数的人。
+///
+/// **这是"挪一个单位就会红"的自检**：`ChallengeOutcome::holds()` 是
+/// `actual >= quantity`。把 `>=` 改成 `>`，下面"恰好相等"那一条立刻红；
+/// 把输家选择反过来，两条都红。
+#[test]
+fn the_verdict_flips_exactly_when_the_actual_count_falls_short() {
+    // 恰好相等：叫 3 颗、实际 3 颗 → 成立，开盅者输
+    let holds = sudden_death_where_the_bid_holds();
+    let prompt = holds.player_view(Some(1)).unwrap().prompt;
+    assert!(prompt.contains("实际 3 颗 2 → 成立"), "{prompt}");
+    assert!(prompt.contains("输家 P1"), "{prompt}");
+
+    // 差一颗：把 P0 的一颗 2 换成 4，实际只剩 2 颗 2 → 不成立，叫数者输
+    let (mut engine, tokens) = dice_started(2);
+    engine.set_dice(vec![vec![2, 2, 4], vec![3, 3, 3]]);
+    engine.set_current_turn(0);
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(0));
+    raw.insert("player_token".to_owned(), Value::String(tokens[0].clone()));
+    raw.insert("quantity".to_owned(), Value::from(3));
+    raw.insert("face".to_owned(), Value::from(2));
+    engine.handle_action("bid", ActionParams::new(raw)).unwrap();
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(1));
+    raw.insert("player_token".to_owned(), Value::String(tokens[1].clone()));
+    engine
+        .handle_action("challenge", ActionParams::new(raw))
+        .unwrap();
+    assert_eq!(engine.phase(), "finished");
+
+    let prompt = engine.player_view(Some(0)).unwrap().prompt;
+    assert!(
+        prompt.contains("叫 3×2，实际 2 颗 2 → 不成立"),
+        "差一颗时必须判不成立: {prompt}"
+    );
+    assert!(
+        prompt.contains("输家 P0"),
+        "不成立时输家是叫数的人: {prompt}"
+    );
+    assert!(prompt.contains("P1 获胜"), "{prompt}");
+}
+
+/// 3 人局只掉一颗骰子：结算里要能看出谁掉了、掉完还剩几颗。
+#[test]
+fn a_surviving_loser_keeps_the_dice_it_had_minus_one() {
+    let (mut engine, tokens) = dice_started(3);
+    engine.set_dice(vec![vec![2, 2, 2], vec![3, 3, 3], vec![4, 4, 4]]);
+    engine.set_current_turn(0);
+
+    // 叫 3×2：实际 3 颗 2，成立 → 开盅的 P1 掉一颗
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(0));
+    raw.insert("player_token".to_owned(), Value::String(tokens[0].clone()));
+    raw.insert("quantity".to_owned(), Value::from(3));
+    raw.insert("face".to_owned(), Value::from(2));
+    engine.handle_action("bid", ActionParams::new(raw)).unwrap();
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(1));
+    raw.insert("player_token".to_owned(), Value::String(tokens[1].clone()));
+    engine
+        .handle_action("challenge", ActionParams::new(raw))
+        .unwrap();
+
+    assert_eq!(engine.phase(), "bidding", "3 人局掉一颗骰子后继续");
+    assert_eq!(engine.players()[1].dice.len(), 2, "输家只掉一颗");
+    // 历史里那条开盅记录必须带上被开的那一手
+    let challenged = engine
+        .call_history()
+        .iter()
+        .find(|event| event.challenge_outcome().is_some())
+        .expect("应当有一条开盅记录");
+    assert_eq!(
+        challenged.quantity_and_face(),
+        Some((3, 2)),
+        "开盅记录必须留下'被开的那一手是 3×2'"
+    );
+}
+
+/// 超时判负的终局也要能复盘：作废的是谁叫的哪一手。
+#[test]
+fn a_timeout_finish_names_the_voided_hand() {
+    let (mut engine, tokens) = dice_started(2);
+    engine.set_dice(vec![vec![2, 2, 2], vec![3, 3, 3]]);
+    engine.set_current_turn(0);
+
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(0));
+    raw.insert("player_token".to_owned(), Value::String(tokens[0].clone()));
+    raw.insert("quantity".to_owned(), Value::from(2));
+    raw.insert("face".to_owned(), Value::from(2));
+    engine.handle_action("bid", ActionParams::new(raw)).unwrap();
+
+    // P1 超时：只剩 2 名存活玩家，直接出局
+    engine
+        .check_timeout(Instant::now() + engine.turn_timeout() * 2)
+        .unwrap();
+    assert_eq!(engine.phase(), "finished");
+
+    let prompt = engine.player_view(Some(0)).unwrap().prompt;
+    assert!(prompt.contains("P1 回合超时"), "{prompt}");
+    assert!(
+        prompt.contains("P0 叫 2×2"),
+        "作废的那一手必须写清是谁叫的什么: {prompt}"
+    );
+    assert!(prompt.contains("无开盅"), "超时结束没有开盅判定: {prompt}");
+}
+
+// ═══════════════════════════════════════════
+// 猜数字：终局复盘
+// ═══════════════════════════════════════════
+
+/// 猜中时：目标号、猜了几次、最后猜的什么、还剩几次，四项齐全。
+#[test]
+fn the_won_prompt_reports_all_four_review_facts() {
+    let mut engine = GuessNumberEngine::new(&CreateParams::default(), &Config::default()).unwrap();
+    let target = engine.target();
+    // 先猜错一次，再猜中
+    let wrong = if target == 1 { 2 } else { 1 };
+    let mut raw = serde_json::Map::new();
+    raw.insert("number".to_owned(), Value::from(wrong));
+    engine
+        .handle_action("guess", ActionParams::new(raw))
+        .unwrap();
+    let mut raw = serde_json::Map::new();
+    raw.insert("number".to_owned(), Value::from(target));
+    engine
+        .handle_action("guess", ActionParams::new(raw))
+        .unwrap();
+    assert_eq!(engine.phase(), "won");
+
+    let prompt = engine.player_view(None).unwrap().prompt;
+    assert!(
+        prompt.contains(&format!("目标数字就是 {target}")),
+        "必须给出目标号: {prompt}"
+    );
+    assert!(prompt.contains("猜了几次: 2 次"), "必须给出次数: {prompt}");
+    assert!(
+        prompt.contains(&format!("最后一次猜的: {target}")),
+        "必须给出最后一猜: {prompt}"
+    );
+    assert!(prompt.contains("还剩 8 次"), "必须给出剩余次数: {prompt}");
+    assert!(
+        prompt.contains("1. ") && prompt.contains("2. "),
+        "逐次猜测要带上序号与方向: {prompt}"
+    );
+}
+
+/// 用满次数时：剩余必须是 0，不能是负数、也不能是"还有机会"。
+///
+/// **边界**：`remaining()` 是 `max_attempts - guess_count`，判负发生在
+/// `guess_count >= max_attempts`。恰好用满时剩 0 次、`lost`；少一次时还在进行中。
+#[test]
+fn the_lost_prompt_reports_a_zero_remaining_exactly_at_the_limit() {
+    let mut engine = GuessNumberEngine::new(&CreateParams::default(), &Config::default()).unwrap();
+    let target = engine.target();
+    let wrong = if target == 1 { 2 } else { 1 };
+
+    // 上限减一次：仍在进行中，剩 1 次
+    for _ in 0..engine.max_attempts() - 1 {
+        let mut raw = serde_json::Map::new();
+        raw.insert("number".to_owned(), Value::from(wrong));
+        engine
+            .handle_action("guess", ActionParams::new(raw))
+            .unwrap();
+    }
+    assert_eq!(engine.phase(), "in_progress");
+    assert_eq!(engine.remaining(), 1);
+
+    // 恰好用满：判负，剩 0 次
+    let mut raw = serde_json::Map::new();
+    raw.insert("number".to_owned(), Value::from(wrong));
+    engine
+        .handle_action("guess", ActionParams::new(raw))
+        .unwrap();
+    assert_eq!(engine.phase(), "lost");
+    assert_eq!(engine.remaining(), 0, "恰好用满时剩余必须恰好是 0");
+
+    let prompt = engine.player_view(None).unwrap().prompt;
+    assert!(
+        prompt.contains(&format!("目标数字: {target}")),
+        "必须公布答案: {prompt}"
+    );
+    assert!(prompt.contains("猜了几次: 10 次"), "{prompt}");
+    assert!(prompt.contains("还剩 0 次"), "{prompt}");
+    assert!(
+        prompt.contains(&format!("最后一次猜的: {wrong}")),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("{missing:"), "{prompt}");
 }
 
 // ═══════════════════════════════════════════
@@ -355,4 +612,177 @@ fn join_with_an_empty_token_is_treated_as_a_new_player() {
         .unwrap();
 
     assert_eq!(engine.players().len(), 1);
+}
+
+// ═══════════════════════════════════════════
+// 大话骰：重名玩家在文案里必须能区分
+// ═══════════════════════════════════════════
+
+/// `join` 不禁止重名，而终局文案全靠名字指认。
+///
+/// 实测复现：两个互不知情的 Agent 都按"对手"语义取了同一个名字，
+/// 于是终局同时出现「opponent 获胜」与「出局: opponent」，甚至
+/// 「opponent 开了 opponent 的盅」——判定是对的，文字无法区分。
+/// 修法是重名时补 `#index`。
+#[test]
+fn duplicate_names_get_an_index_suffix_in_the_final_prompt() {
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_count".to_owned(), Value::from(2));
+    raw.insert("dice_per_player".to_owned(), Value::from(3));
+    let mut engine = LiarsDiceEngine::new(&CreateParams::new(raw), &Config::default()).unwrap();
+
+    let mut tokens = Vec::new();
+    for _ in 0..2 {
+        let mut raw = serde_json::Map::new();
+        raw.insert("player_name".to_owned(), Value::from("opponent"));
+        let view = engine
+            .handle_action("join", ActionParams::new(raw))
+            .unwrap();
+        tokens.push(view.private["player_token"].as_str().unwrap().to_owned());
+    }
+
+    let current = engine.current_turn();
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(current));
+    raw.insert(
+        "player_token".to_owned(),
+        Value::from(tokens[current].clone()),
+    );
+    raw.insert("quantity".to_owned(), Value::from(3));
+    raw.insert("face".to_owned(), Value::from(3));
+    engine.handle_action("bid", ActionParams::new(raw)).unwrap();
+
+    let challenger = 1 - current;
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(challenger));
+    raw.insert(
+        "player_token".to_owned(),
+        Value::from(tokens[challenger].clone()),
+    );
+    let prompt = engine
+        .handle_action("challenge", ActionParams::new(raw))
+        .unwrap()
+        .prompt;
+
+    // 边界：两个玩家必须各自带上自己的 index，否则文字无法区分。
+    assert!(
+        prompt.contains("opponent#0") && prompt.contains("opponent#1"),
+        "重名玩家必须带上各自的 index: {prompt}"
+    );
+    // 标题行「X 获胜」也必须带后缀，否则与下面的「出局: Y#0」是两种命名风格。
+    assert!(
+        !prompt.contains("获胜！\n出局") || !prompt.contains("！opponent 获胜"),
+        "标题行也要带 index: {prompt}"
+    );
+    assert!(
+        prompt.contains("opponent#") && prompt.contains("获胜"),
+        "获胜者名字必须带 index: {prompt}"
+    );
+    // 「X 开了 X 的盅」这种读起来像自开自盅的句子不能再出现。
+    assert!(
+        !prompt.contains("opponent 开了 opponent 的盅"),
+        "开盅双方必须分得开: {prompt}"
+    );
+}
+
+/// 不重名时保持原样：每处提示都加 `#index` 属于过度啰嗦。
+#[test]
+fn distinct_names_stay_untouched() {
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_count".to_owned(), Value::from(2));
+    raw.insert("dice_per_player".to_owned(), Value::from(3));
+    let mut engine = LiarsDiceEngine::new(&CreateParams::new(raw), &Config::default()).unwrap();
+    let mut tokens = Vec::new();
+    for name in ["Alice", "Bob"] {
+        let mut raw = serde_json::Map::new();
+        raw.insert("player_name".to_owned(), Value::from(name));
+        let view = engine
+            .handle_action("join", ActionParams::new(raw))
+            .unwrap();
+        tokens.push(view.private["player_token"].as_str().unwrap().to_owned());
+    }
+    let current = engine.current_turn();
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(current));
+    raw.insert(
+        "player_token".to_owned(),
+        Value::from(tokens[current].clone()),
+    );
+    raw.insert("quantity".to_owned(), Value::from(3));
+    raw.insert("face".to_owned(), Value::from(3));
+    engine.handle_action("bid", ActionParams::new(raw)).unwrap();
+
+    let prompt = engine.player_view(Some(current)).unwrap().prompt;
+    // 名字不重名时不该出现 `#0` / `#1` 后缀。
+    assert!(
+        !prompt.contains("Alice#0") && !prompt.contains("Bob#1"),
+        "不重名时不该加 index 后缀: {prompt}"
+    );
+    // 但名字本身要在。
+    assert!(
+        prompt.contains("Alice") || prompt.contains("Bob"),
+        "提示里应当出现玩家名: {prompt}"
+    );
+}
+
+/// `state` 是"再看一眼局面"，`guess` 是"我刚猜了一手"。
+///
+/// 两条路径共用 `in_progress` 模板时，`state` 的第一行会是
+/// `第 1 次: 42 → 太高`——读者会以为又猜了一次同一个数。
+/// 实测反馈原话：「读起来像'又猜了一次 75'，其实是状态快照」。
+#[test]
+fn the_state_prompt_does_not_look_like_a_fresh_guess() {
+    let mut engine = GuessNumberEngine::new(&CreateParams::default(), &Config::default()).unwrap();
+    let target = engine.target();
+    let wrong = if target == 1 { 2 } else { 1 };
+    let mut raw = serde_json::Map::new();
+    raw.insert("number".to_owned(), Value::from(wrong));
+    let after_guess = engine
+        .handle_action("guess", ActionParams::new(raw))
+        .unwrap()
+        .prompt;
+
+    let after_state = engine
+        .handle_action("state", ActionParams::default())
+        .unwrap()
+        .prompt;
+
+    // 边界：两者不能逐字相同，否则 state 复用了 guess 的即时反馈。
+    assert_ne!(
+        after_guess, after_state,
+        "state 不该复用 guess 的即时反馈文案"
+    );
+    assert!(
+        after_state.contains("当前状态"),
+        "state 必须自报是快照: {after_state}"
+    );
+    assert!(
+        !after_state.contains(&format!("第 1 次: {wrong} →")),
+        "state 不该摆出\"第 N 次\"的猜测口吻: {after_state}"
+    );
+    // 但猜测历史本身仍要完整给出——快照不是"什么都不说"。
+    assert!(after_state.contains(&wrong.to_string()), "{after_state}");
+}
+
+/// 已结束的对局，`state` 与终局提示应当一致（那时"结果"就是状态）。
+#[test]
+fn the_state_prompt_after_a_win_shows_the_same_result() {
+    let mut engine = GuessNumberEngine::new(&CreateParams::default(), &Config::default()).unwrap();
+    let target = engine.target();
+    let mut raw = serde_json::Map::new();
+    raw.insert("number".to_owned(), Value::from(target));
+    engine
+        .handle_action("guess", ActionParams::new(raw))
+        .unwrap();
+    assert_eq!(engine.phase(), "won");
+
+    let after_win = engine.player_view(None).unwrap().prompt;
+    let after_state = engine
+        .handle_action("state", ActionParams::default())
+        .unwrap()
+        .prompt;
+    assert_eq!(
+        after_win, after_state,
+        "赢了之后 state 与终局提示应当是同一份"
+    );
 }

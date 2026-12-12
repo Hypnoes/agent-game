@@ -101,6 +101,58 @@ async fn tools_endpoint_carries_the_display_names() {
 // 建局：body 形态
 // ═══════════════════════════════════════════
 
+/// `state` 的提示词是"当前快照"，`guess` 的是"我刚猜了一手"。
+///
+/// REST 的 `state_action` 曾经直接调 `engine.player_view()`，绕过了
+/// `handle_action("state")`，于是 REST 上 `state` 与 `guess` 返回一模一样的
+/// 文本——而 MCP 侧已经分开了。同一个动作在两条通道上语义必须一致。
+#[tokio::test]
+async fn the_state_action_reads_as_a_snapshot_not_as_a_fresh_guess() {
+    let app = create_app(state());
+
+    let (status, created) =
+        call(app.clone(), "POST", "/api/v1/games/guess_number", None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    let (status, after_guess) = call(
+        app.clone(),
+        "POST",
+        &format!("/api/v1/games/{sid}/actions"),
+        Some(r#"{"action": "guess", "number": 50}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after_guess}");
+    let guess_prompt = after_guess["prompt"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+
+    let (status, after_state) = call(
+        app,
+        "POST",
+        &format!("/api/v1/games/{sid}/actions"),
+        Some(r#"{"action": "state", "timeout": 0}"#),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after_state}");
+    let state_prompt = after_state["prompt"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+
+    assert_ne!(
+        guess_prompt, state_prompt,
+        "state 不该复用 guess 的即时反馈文案"
+    );
+    assert!(
+        state_prompt.contains("当前状态"),
+        "state 的提示词必须自报快照: {state_prompt}"
+    );
+}
+
 #[tokio::test]
 async fn an_empty_body_creates_a_game_with_defaults() {
     let state = state();

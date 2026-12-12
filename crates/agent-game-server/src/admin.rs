@@ -264,19 +264,45 @@ mod tests {
     #[test]
     fn the_dashboard_escapes_before_inner_html() {
         // 每个 `innerHTML =` 赋值里出现的插值都必须先经过 `esc(`。
-        // 完全精确的检查需要解析 JS，这里退一步：断言所有插值点都在
-        // `esc(...)` 的形式里，覆盖 `state` 与 `game` 两类来源。
-        for suspicious in ["${state.", "${game.", "${call.", "${who}"] {
-            if DASHBOARD.contains(suspicious) {
-                // 允许 `${state.all_dice.map(...)}` 这种先 map 后 esc 的写法；
-                // 但 `${who}` 这种直接插入是不允许的。
-                assert_ne!(suspicious, "${who}", "who 必须包在 esc() 里");
+        // 完全精确的检查需要解析 JS，这里退一步：盯住**来自 Agent 的那些字段**，
+        // 并且只在**含 HTML 标签的行**上禁止裸插——纯文本构建函数里拼字符串是
+        // 没问题的，只要它的输出在调用点整体 `esc()`（见下面的正向断言）。
+        //
+        // 不盯 `${state.max_attempts}` / `${state.current_turn}` 这类：它们是引擎
+        // 自己产生的数字，不是外部输入。
+        for suspicious in [
+            "${call.message}",
+            "${call.player_name}",
+            "${game.display_name}",
+            "${name}",
+            "${who}",
+        ] {
+            for line in DASHBOARD.lines() {
+                if !line.contains(suspicious) {
+                    continue;
+                }
+                let builds_html =
+                    line.contains("<span") || line.contains("<div") || line.contains("<td");
+                assert!(
+                    !builds_html,
+                    "{suspicious} 直接插进了 HTML 模板行，必须先 esc()：{line}"
+                );
             }
         }
         // 正向：玩家名、留言、字段值都走 esc
         assert!(DASHBOARD.contains("esc(name)"));
         assert!(DASHBOARD.contains("esc(call.message)"));
         assert!(DASHBOARD.contains("esc(sid)"));
+        // `describeCall` / `describeHistoryEvent` 返回**纯文本**，转义责任在调用点：
+        // 它们的输出必须整体包在 `esc(...)` 里，否则玩家名与 bluff 留言会裸奔。
+        assert!(
+            DASHBOARD.contains("esc(describeCall("),
+            "describeCall 的调用点必须整体 esc()"
+        );
+        assert!(
+            DASHBOARD.contains("esc(describeHistoryEvent("),
+            "describeHistoryEvent 的调用点必须整体 esc()"
+        );
     }
 
     #[test]

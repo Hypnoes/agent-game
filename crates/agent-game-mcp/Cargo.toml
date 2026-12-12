@@ -13,6 +13,8 @@ agent-game-server-core.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+# 单人局的 `player_token` 在这里签发（身份住在传输层，不在引擎里）。
+rand.workspace = true
 rmcp = { workspace = true, features = [
     "server",
     "transport-streamable-http-server",

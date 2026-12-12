@@ -209,20 +209,15 @@ fn current_call_carries_the_live_bid_after_a_call() {
 
 /// `call_history` 的 JSON 形状是**对外契约**：admin 页面与 Agent prompt 都读它。
 ///
-/// 变的是内部模型（`Call` 拆成 `Bid` + `HistoryEvent`），不变的必须是这个形状：
-/// 每条都是 `{player, player_name, quantity, face, message}`，非叫数
-/// （开盅、超时）的 `quantity` 与 `face` 都是 0。
+/// 每条都是 `{player, player_name, quantity, face, message, actual, bidder,
+/// bidder_name}`。`player` 是"这条记录的当事人"：
+/// - 叫数：叫的人
+/// - 开盅：**开盅的人**；`quantity/face` 与 `bidder` 描述的是**被开的那一手**
+/// - 超时：超时的人；有作废叫数时 `quantity/face` / `bidder` 描述作废的那一手，
+///   否则都是 0 / null
 ///
-/// 这条用例是 review 督促补的：之前只断言 `is_array()`，等于什么都没测——
-/// 改坏了字段名、或者非叫数不输出 `quantity: 0`，套件都不会红。
-/// `call_history` 的 JSON 形状是**对外契约**：admin 页面与 Agent prompt 都读它。
-///
-/// 变的是内部模型（`Call` 拆成 `Bid` + `HistoryEvent`），不变的必须是这个形状：
-/// 每条都是 `{player, player_name, quantity, face, message}`，非叫数
-/// （开盅、超时）的 `quantity` 与 `face` 都是 0。
-///
-/// 这条用例是 review 督促补的：之前只断言 `is_array()`，等于什么都没测——
-/// 改坏了字段名、或者非叫数不输出 `quantity: 0`，套件都不会红。
+/// 条件化 `quantity` 的规则来自子代理反馈："开盅之后看不出叫了几颗"。
+/// 改前开盅记录一律输出 `quantity: 0`，结构化信息只剩 `message` 里的半句。
 #[test]
 fn every_history_entry_has_the_full_json_shape() {
     let (mut engine, tokens) = dice_engine();
@@ -260,32 +255,53 @@ fn every_history_entry_has_the_full_json_shape() {
     assert_eq!(bid_entry["quantity"], 2);
     assert_eq!(bid_entry["face"], 3);
     assert_eq!(bid_entry["message"], "叫一手");
+    // 叫数记录没有判定
+    assert!(bid_entry["actual"].is_null(), "{bid_entry}");
+    // 它携带的手牌就是自己
+    assert_eq!(bid_entry["bidder"], 0, "{bid_entry}");
+    assert_eq!(bid_entry["bidder_name"], "P0", "{bid_entry}");
 
-    // 开盅：quantity 与 face 都是 0，但字段**必须存在**
     let challenge_entry = &history[1];
-    assert_eq!(challenge_entry["player"], 1);
+    assert_eq!(challenge_entry["player"], 1, "开盅记录的 player 是开盅者");
     assert_eq!(challenge_entry["player_name"], "P1");
+    // 开盅记录携带的是**被开的那一手**：P0 叫的 2×3
     assert_eq!(
-        challenge_entry["quantity"], 0,
-        "非叫数的 quantity 必须是 0（不是缺失）"
+        challenge_entry["quantity"], 2,
+        "开盅记录必须报出被开了几颗: {challenge_entry}"
     );
     assert_eq!(
-        challenge_entry["face"], 0,
-        "非叫数的 face 必须是 0（不是缺失）"
+        challenge_entry["face"], 3,
+        "开盅记录必须报出被开的面值: {challenge_entry}"
     );
+    assert_eq!(
+        challenge_entry["bidder"], 0,
+        "被开的那一手是 P0 叫的: {challenge_entry}"
+    );
+    assert_eq!(challenge_entry["bidder_name"], "P0", "{challenge_entry}");
     // 骰子已经用 `set_dice` 固定成 `[1,2,3] / [4,5,6] / [1,1,1]`。
     // 面值 3 的计数**包含百搭的 1**（`count_face` 里 `die == face || (die == 1 && face != 1)`）：
-    // 一张 3 + 两张 1 = 5。所以文案可以精确断言（review 指出）。
-    //
-    // 我第一版按"只有一张 3"写成 1，测试立刻红了——百搭规则得先数清楚。
+    // 一张 3 + 两张 1 = 5。
     assert_eq!(
-        challenge_entry["message"], "开！(实际 5 个 3)",
-        "开盅消息里的实际数量要把百搭的 1 算进去"
+        challenge_entry["actual"], 5,
+        "开盅记录必须报出实际数量（含百搭）: {challenge_entry}"
+    );
+    assert_eq!(
+        challenge_entry["message"], "开！P0 叫 2×3，实际 5 个 3 → 成立",
+        "开盅消息必须同时给出叫数、实际与判定"
     );
 
-    // 每条都必须有全部五个键
+    // 每条都必须有全部八个键
     for (index, entry) in history.iter().enumerate() {
-        for key in ["player", "player_name", "quantity", "face", "message"] {
+        for key in [
+            "player",
+            "player_name",
+            "quantity",
+            "face",
+            "message",
+            "actual",
+            "bidder",
+            "bidder_name",
+        ] {
             assert!(
                 entry.get(key).is_some(),
                 "第 {index} 条缺字段 {key}: {entry}"
@@ -351,18 +367,39 @@ fn a_timeout_entry_serialises_like_any_other_non_bid() {
         timeout_entry["message"], "超时判负（本轮作废）",
         "超时消息是固定文案"
     );
-    // 五个字段一个不少，且非叫数的两个数值字段是 0
-    for key in ["player", "player_name", "quantity", "face", "message"] {
+    // 八个字段一个不少
+    for key in [
+        "player",
+        "player_name",
+        "quantity",
+        "face",
+        "message",
+        "actual",
+        "bidder",
+        "bidder_name",
+    ] {
         assert!(
             timeout_entry.get(key).is_some(),
             "超时记录缺字段 {key}: {timeout_entry}"
         );
     }
+    // 本轮作废的是 P0 叫的 1×2：字段描述的是那一手，不是超时者
     assert_eq!(
-        timeout_entry["quantity"], 0,
-        "超时的 quantity 必须是 0（不是缺失）"
+        timeout_entry["quantity"], 1,
+        "超时记录必须报出被作废的那一手有几颗: {timeout_entry}"
     );
-    assert_eq!(timeout_entry["face"], 0, "超时的 face 必须是 0（不是缺失）");
+    assert_eq!(
+        timeout_entry["face"], 2,
+        "超时记录必须报出被作废的那一面: {timeout_entry}"
+    );
+    assert_eq!(
+        timeout_entry["bidder"], 0,
+        "作废的那一手是 P0 叫的: {timeout_entry}"
+    );
+    assert!(
+        timeout_entry["actual"].is_null(),
+        "超时没有开盅判定: {timeout_entry}"
+    );
 }
 
 #[test]
@@ -597,7 +634,15 @@ fn each_engine_exposes_its_own_prompt_set() {
     names.sort();
     assert_eq!(
         names,
-        vec!["in_progress", "in_progress_first", "lost", "won"]
+        vec![
+            "in_progress",
+            "in_progress_first",
+            "lost",
+            // `state` 的快照文案与 `guess` 的即时反馈分开：共用 `in_progress`
+            // 会让 `state` 读起来像"又猜了一次"。
+            "state_in_progress",
+            "won"
+        ]
     );
 
     let (dice, _) = dice_engine();

@@ -8,7 +8,7 @@
 //!
 //! 这个文件把 `execute` 当作被测单元，逐个钉住它的分支。
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -564,6 +564,174 @@ async fn two_connections_do_not_share_a_cached_session() {
         .await
         .unwrap();
     assert_eq!(server.manager().len(), 2, "两条连接各开一局");
+}
+
+// ═══════════════════════════════════════════
+// 单人局的身份：签发 token、按 token 寻址、错 token 拒绝
+// ═══════════════════════════════════════════
+
+/// 从开局提示词里取出签发的 token（`🔑 player_token: xxxx`）。
+fn issued_token(prompt: &str) -> String {
+    let marker = "🔑 player_token: ";
+    let start = prompt.find(marker).expect("开局提示词里必须带 token") + marker.len();
+    let rest = &prompt[start..];
+    let end = rest.find('\n').unwrap_or(rest.len());
+    rest[..end].trim().to_owned()
+}
+
+#[tokio::test]
+async fn a_started_single_player_game_returns_a_token() {
+    // 没有这一行，客户端就没有任何办法在无状态连接上回到自己那一局。
+    let server = server();
+    let text = call(&server, CONN_A, "guess_number_start", json!({}))
+        .await
+        .unwrap();
+    let token = issued_token(&text);
+    assert_eq!(token.len(), 12, "48 位熵的十六进制: {token}");
+    assert!(
+        token.chars().all(|ch| ch.is_ascii_hexdigit()),
+        "token 必须是十六进制: {token}"
+    );
+    assert!(
+        text.contains("不来自连接"),
+        "必须告诉 Agent 身份来自 token: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_connection_with_the_token_reaches_the_same_game() {
+    // 语法糖的容错面：换一条连接（模拟无状态客户端的下一个请求）、带上 token，
+    // 必须回到同一局而不是再开一局。
+    let server = server();
+    let text = call(&server, CONN_A, "guess_number_start", json!({}))
+        .await
+        .unwrap();
+    let token = issued_token(&text);
+
+    call(
+        &server,
+        CONN_B,
+        "guess_number_guess",
+        json!({"number": 50, "player_token": token}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.manager().len(), 1, "带 token 不该另开一局");
+}
+
+#[tokio::test]
+async fn a_stranger_token_cannot_read_a_single_player_game() {
+    // AGENTS.md 第 4 条的意图同样适用于单人局：带一个**形态合法但对不上**的
+    // token，必须拒绝，而不是退化成"按连接缓存开一局新的"。
+    let server = server();
+    call(&server, CONN_A, "guess_number_start", json!({}))
+        .await
+        .unwrap();
+
+    let error = call(
+        &server,
+        CONN_A,
+        "guess_number_state",
+        json!({"player_token": "deadbeefcafe"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.is_client_error());
+    assert!(error.to_string().contains("不匹配"), "{error}");
+    assert_eq!(server.manager().len(), 1, "陌生 token 不该建出对局");
+}
+
+#[tokio::test]
+async fn a_request_without_a_token_still_reaches_its_cached_game() {
+    // 兼容：老用法不带 token 也必须能用。缓存已经定位到那一局时，传输层补上
+    // 签发的 token，再走同一份校验。
+    let server = server();
+    call(&server, CONN_A, "guess_number_start", json!({}))
+        .await
+        .unwrap();
+
+    let text = call(&server, CONN_A, "guess_number_guess", json!({"number": 50}))
+        .await
+        .unwrap();
+    assert!(!text.is_empty());
+    assert_eq!(server.manager().len(), 1, "不带 token 的老用法不该开新局");
+}
+
+#[tokio::test]
+async fn a_second_start_opens_a_new_game_with_a_new_token() {
+    // `start` 的语义是"再开一局"，不是"回到原局"。这条钉住它与 token 寻址
+    // 的边界：`start` 走新建分支，绕过按 token 查找。
+    let server = server();
+    let first = call(&server, CONN_A, "guess_number_start", json!({}))
+        .await
+        .unwrap();
+    let second = call(&server, CONN_A, "guess_number_start", json!({}))
+        .await
+        .unwrap();
+
+    assert_eq!(server.manager().len(), 2, "第二次 start 必须是新局");
+    assert_ne!(
+        issued_token(&first),
+        issued_token(&second),
+        "新一局必须签发新 token"
+    );
+}
+
+#[tokio::test]
+async fn two_stateless_clients_do_not_collide_on_the_fallback_key() {
+    // 无状态客户端全部落在同一个回落键上。缓存只有"最近一次 start"，所以
+    // 第一个客户端的后续调用会落到第二个客户端的局里——身份必须由 token 决定，
+    // 缓存只当提示。这里钉住"按 token 寻址优先于连接缓存"。
+    let server = server();
+    let first = call(&server, CONN_A, "guess_number_start", json!({}))
+        .await
+        .unwrap();
+    let first_token = issued_token(&first);
+    let second = call(&server, "fallback", "guess_number_start", json!({}))
+        .await
+        .unwrap();
+    let second_token = issued_token(&second);
+    assert_eq!(server.manager().len(), 2);
+
+    // 第一个客户端的 token 仍然指向它自己那一局，而不是缓存里的新局
+    call(
+        &server,
+        CONN_A,
+        "guess_number_guess",
+        json!({"number": 50, "player_token": first_token}),
+    )
+    .await
+    .unwrap();
+    call(
+        &server,
+        CONN_B,
+        "guess_number_guess",
+        json!({"number": 50, "player_token": second_token}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.manager().len(), 2, "带 token 的调用不该开新局");
+}
+
+#[tokio::test]
+async fn a_single_player_index_other_than_zero_is_rejected() {
+    // 单人局只有 0 号。索引 1 说明调用方以为这里有多名玩家，必须拒绝而不是
+    // 静默按 0 号处理。
+    let server = server();
+    call(&server, CONN_A, "guess_number_start", json!({}))
+        .await
+        .unwrap();
+
+    let error = call(
+        &server,
+        CONN_A,
+        "guess_number_state",
+        json!({"player_index": 1}),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.is_client_error());
+    assert!(error.to_string().contains('1'), "{error}");
 }
 
 // ═══════════════════════════════════════════

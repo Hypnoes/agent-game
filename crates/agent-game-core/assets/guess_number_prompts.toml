@@ -1,24 +1,46 @@
 # 猜数字提示词 —— 改这个文件然后 POST /api/v1/admin/prompts/reload 即可生效，不用重启。
 #
-# 与 Python 版 `assets/guess_number_prompts.py` 逐字一致。占位符语法只有两种：
-# `{name}` 与 `{name:g}`（浮点去掉多余的零）。
+# 占位符语法只有两种：`{name}` 与 `{name:g}`（浮点去掉多余的零）。
+#
+# 结束（`won` / `lost`）是复盘视图，四项必须齐全：
+# 目标数字、猜了几次、最后一次猜的什么、还剩几次。
+#
+# 五个占位符在两种结束态下都有值，因此两个模板可以共用同一段复盘正文：
+# `count` 用了多少次、`remaining` 还剩几次（用满时是 0）、`last_guess` 最后猜的数、
+# `target` 目标数字、`guess_list` 逐次猜测。
 
 [templates]
 won = """
-🎉 你猜对了！答案就是 {last_guess}。
-共用了 {count} 次猜测。
+🎉 猜对了！目标数字就是 {target}。
+📊 猜了几次: {count} 次（上限 {max_attempts} 次，还剩 {remaining} 次没用）
+🔢 最后一次猜的: {last_guess} → 对了
+📜 逐次猜测: {guess_list}
 
 要再来一局吗？调用 guess_number_start 开始新游戏。"""
 
 lost = """
-😞 游戏结束，用完 {max_attempts} 次机会。
-答案: {target}
-历史: {history}
+😞 游戏结束，{max_attempts} 次机会用完了。
+🎯 目标数字: {target}（你一直没猜中）
+📊 猜了几次: {count} 次（还剩 {remaining} 次）
+🔢 最后一次猜的: {last_guess}
+📜 逐次猜测: {guess_list}
 
 要再来一局吗？调用 guess_number_start 开始新游戏。"""
 
 in_progress = """
 第 {count} 次: {last_number} → {hint}
+剩余 {remaining} 次 | 范围 {min_num}-{max_num}
+历史: {history}
+
+🎮 **游戏进行中**。调用 guess_number_guess(number=N) 继续。"""
+
+# `state` 专用：明确说这是当前快照。
+#
+# `guess` 返回的第一行是"我刚猜的那一手"，`state` 若复用同一模板，
+# 读者会以为又猜了一次同一个数。
+state_in_progress = """
+📋 **当前状态**（这是快照，你刚才没有猜）
+已猜 {count} 次，最近一手: {last_number} → {hint}
 剩余 {remaining} 次 | 范围 {min_num}-{max_num}
 历史: {history}
 

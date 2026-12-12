@@ -267,19 +267,27 @@
   <script>
     // ── 约定 ──
     //
-    // 后端返回的是信封：{ session_id, game_type, display_name, state }。
-    // `state` 是**引擎自己的** JSON，页面不假设它的键名——除了两个所有引擎
-    // 都该提供的：`phase`（或 `status`）与 `players`。新游戏只要给这两个，
-    // 页面就能显示得像样；其余字段原样列出，不需要改这个文件。
+    // 后端返回的是信封：{ session_id, game_type, display_name, state, created_at }。
+    // `state` 是**引擎自己的** JSON，页面不假设它的键名；认识的字段用好看的
+    // 样式，其余原样列出。新游戏只要给出 `phase`（或 `status`）就能显示得像样。
     //
     // 展示名由服务端下发（`display_name`），页面不硬编码任何游戏名。
     // 状态只分"进行中 / 已结束"两类——旧版维护了一张 STATUS_ORDER 表，
     // 新游戏必须回来加一行，那是错误的耦合。
+    //
+    // `created_at` 是**本进程内的毫秒数**（距进程启动），不是 Unix 时间戳。
+    // 页面先反推进程启动时刻，再换算成墙钟时间；列表与详情用同一份换算。
 
     const API = {
       games: '/api/v1/admin/games',
       ws: '/api/v1/admin/ws',
     };
+
+    // 进程启动时刻（Unix 毫秒）。收到第一份列表时反推出来。
+    //
+    // 改前页面把 `created_at` 当 Unix 毫秒直接 `new Date()`，于是 8800 端口上
+    // 所有对局都显示成 `08:xx:xx`——那是"进程跑了多久"，不是时间。
+    let processStartedAt = null;
 
     let activeId = null;
 
@@ -297,11 +305,42 @@
         .replace(/'/g, '&#39;');
     }
 
-    function formatTime(ms) {
-      if (ms == null) return '—';
-      const d = new Date(Number(ms));
-      if (Number.isNaN(d.getTime())) return '—';
+    // 进程内偏移量 → 墙钟时间。没有校准过就返回 null（宁可不显示也不显示假时间）。
+    function wallClock(offsetMs) {
+      if (offsetMs == null || processStartedAt == null) return null;
+      const offset = Number(offsetMs);
+      if (!Number.isFinite(offset)) return null;
+      return new Date(processStartedAt + offset);
+    }
+
+    function formatTime(offsetMs) {
+      if (offsetMs == null) return '—';
+      const d = wallClock(offsetMs);
+      if (d == null || Number.isNaN(d.getTime())) return '—';
       return d.toLocaleTimeString() + '.' + String(d.getMilliseconds()).padStart(3, '0');
+    }
+
+    // 相对时间：列表里"多久以前开的"比钟点更好读。超过一天退回日期时间。
+    function formatAgo(offsetMs, now) {
+      const d = wallClock(offsetMs);
+      if (d == null || Number.isNaN(d.getTime())) return '—';
+      const at = now == null ? Date.now() : Number(now);
+      const seconds = Math.round((at - d.getTime()) / 1000);
+      if (seconds < 60) return '刚刚';
+      if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
+      if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时前`;
+      return d.toLocaleString();
+    }
+
+    // 由最新一行的 `created_at` 反推进程启动时刻：它离"现在"最近，误差最小。
+    function calibrateClock(games, now) {
+      const at = now == null ? Date.now() : Number(now);
+      const offsets = (games ?? [])
+        .map((game) => Number(game.created_at))
+        .filter((offset) => Number.isFinite(offset));
+      if (!offsets.length) return null;
+      processStartedAt = at - Math.max(...offsets);
+      return processStartedAt;
     }
 
     // ── 请求 ──
@@ -341,6 +380,7 @@
         tbody.innerHTML = '<tr><td colspan="5" class="empty">暂无对局 — 让 Agent 开始游戏吧</td></tr>';
         return;
       }
+      calibrateClock(games);
 
       // 进行中的排前面；同组内按创建时间倒序。不引入状态名优先级表。
       games.sort((a, b) => {
@@ -349,23 +389,21 @@
         return finishedA - finishedB || Number(b.created_at ?? 0) - Number(a.created_at ?? 0);
       });
 
+      const now = Date.now();
       tbody.innerHTML = games.map((game) => {
         const state = game.state ?? {};
         const phase = state.phase ?? state.status ?? '?';
         const finished = isFinished(state);
         const sid = String(game.session_id ?? '');
         const type = esc(game.display_name ?? game.game_type ?? '?');
-        const players = Array.isArray(state.players) ? state.players.join(' vs ') : '';
-        const call = state.current_call
-          ? `${esc(state.current_call.quantity)}×${esc(state.current_call.face)}`
-          : '—';
+        const created = formatAgo(game.created_at, now);
 
         return `<tr data-id="${esc(sid)}" style="cursor:pointer">
       <td><span class="game-type">${type}</span></td>
       <td><code>${esc(sid)}</code></td>
       <td><span class="status ${finished ? 'done' : 'live'}">${esc(phase)}</span></td>
-      <td>${esc(players)} | 叫: ${call}</td>
-      <td class="time-cell">${esc(formatTime(game.created_at))}</td>
+      <td>${renderRowDetail(state)}</td>
+      <td class="time-cell" title="${esc(formatTime(game.created_at))}">${esc(created)}</td>
     </tr>`;
       }).join('');
 
@@ -373,6 +411,69 @@
       for (const row of tbody.querySelectorAll('tr[data-id]')) {
         row.addEventListener('click', () => showDetail(row.dataset.id));
       }
+    }
+
+    // 一行对局"最有信息量的那点东西"。
+    //
+    // 只凭**状态字段的结构**判断，不认游戏名：
+    // - 有 `players`：这是多人的，显示对阵 + 当前叫数；
+    // - 没有：显示这个游戏自己的进度字段（有 `guesses`/`guess_count` 就是
+    //   "第 N/M 次"，有 `current_turn` 就显示轮到谁），都没有再退回通用摘要。
+    //
+    // 旧版写死成 `${players} | 叫: ${call}`，于是单人局的这一列永远是
+    // `| 叫: —`——不是取值坏了，是**列的语义对单人游戏不适用**。
+    function renderRowDetail(state) {
+      const players = Array.isArray(state.players) && state.players.length
+        ? state.players.join(' vs ')
+        : '';
+      if (players) {
+        // 结束的对局没有 `current_call`（已被开盅/超时清零），上一手才是读者想看的。
+        // 只写"叫: —"等于把结果藏起来——这正是"已结束那行看起来空"的原因。
+        const live = state.current_call;
+        if (live) {
+          return `${esc(players)} | 叫: ${esc(live.quantity)}×${esc(live.face)}`;
+        }
+        const last = Array.isArray(state.call_history) && state.call_history.length
+          ? state.call_history[state.call_history.length - 1]
+          : null;
+        const winner = state.winner_name
+          ?? (state.winner != null && state.players[state.winner] != null
+            ? state.players[state.winner]
+            : null);
+        const outcome = winner != null ? `胜者 ${winner}` : isFinished(state) ? '已结束' : '叫: —';
+        const lastText = last ? describeHistoryEvent(last) : '';
+        return `${esc(players)} | ${esc(outcome)}${lastText ? ` | 末手: ${esc(lastText)}` : ''}`;
+      }
+
+      // 单人局：进度优先（猜了几次 / 还剩几次），其次"轮到谁"。
+      let attempts = null;
+      if (Array.isArray(state.guesses)) {
+        attempts = state.guesses.length;
+      } else if (typeof state.guess_count === 'number') {
+        attempts = state.guess_count;
+      }
+      if (attempts != null) {
+        const max = typeof state.max_attempts === 'number' ? `/${state.max_attempts}` : '';
+        const last = Array.isArray(state.guesses) && state.guesses.length
+          ? state.guesses[state.guesses.length - 1]
+          : null;
+        const tail = last && last.number != null
+          ? ` | 最近: ${esc(last.number)} ${esc(hintOf(last.result))}`
+          : '';
+        return `第 ${esc(attempts)}${esc(max)} 次${tail}`;
+      }
+      if (state.current_turn != null) {
+        return `轮到 ${esc(state.current_turn)}`;
+      }
+      return '—';
+    }
+
+    // 猜数结果 → 人话。未知结果原样回显（新游戏可以自己发明结果名）。
+    function hintOf(result) {
+      if (result === 'too_low') return '太低';
+      if (result === 'too_high') return '太高';
+      if (result === 'correct') return '猜中';
+      return result == null ? '' : String(result);
     }
 
     // ── 详情 ──
@@ -399,10 +500,40 @@
 
     // 渲染引擎状态。认识的字段用好看的样式，其余原样列出——
     // 这样新游戏不需要改这个页面就能看到自己的状态。
+    //
+    // 收掉了三类"途中的效果"：恒空字段（`loser: null`、`last_message: ""`）、
+    // 与上面重复的摘要项（winner / loser 已经单独渲染）、以及没有独立含义的
+    // 计数（`guess_count` 由猜测历史本身表达）。
     function renderState(state) {
       const handled = new Set(['phase', 'status', 'players', 'alive', 'all_dice',
-        'current_call', 'call_history', 'ended_at', 'ended_at_ms', 'created_at']);
+        'current_call', 'call_history', 'guesses', 'guess_count',
+        'winner', 'winner_name', 'loser', 'last_message',
+        'ended_at', 'ended_at_ms', 'created_at']);
       const parts = [];
+
+      // 对阵 + 轮到谁 + 胜负：一行摘要，替代原来那串 `key=value`
+      const headline = [];
+      if (Array.isArray(state.players) && state.players.length) {
+        headline.push(state.players.map((name, index) => {
+          const alive = Array.isArray(state.alive) ? state.alive[index] : true;
+          return alive ? String(name) : `${name}（已出局）`;
+        }).join(' vs '));
+      }
+      // 单一事实来源：阶段名放在摘要里，否则空状态就只剩"暂无数据"。
+      const phase = state.phase ?? state.status;
+      if (phase != null) headline.push(String(phase));
+      if (state.current_turn != null && !isFinished(state)) {
+        headline.push(`轮到 ${state.current_turn}`);
+      }
+      const winnerName = state.winner_name
+        ?? (state.winner != null && Array.isArray(state.players) ? state.players[state.winner] : null);
+      if (winnerName != null) headline.push(`胜者 ${winnerName}`);
+      // 单人局没有对阵，用"本次 / 本局"这种不指名游戏的标签，省下一行空 `—`。
+      const headlineKey = Array.isArray(state.players) && state.players.length ? '对局' : '状态';
+      if (headline.length) {
+        parts.push(`<div class="row"><span class="key">${headlineKey}</span>
+      <span>${esc(headline.join('  ·  '))}</span></div>`);
+      }
 
       // 骰子：每个玩家一列
       if (Array.isArray(state.all_dice) && Array.isArray(state.players)) {
@@ -416,25 +547,35 @@
         parts.push(`<div class="dice">${seats.join('')}</div>`);
       }
 
-      // 叫数历史
+      // 当前叫数：改前它在 `handled` 里却没有渲染分支，于是详情里**看不到**
+      // 当前叫数——只有历史里能推断出来。
+      if (state.current_call && typeof state.current_call === 'object') {
+        parts.push(`<div class="row"><span class="key">当前叫数</span>
+      <span>${esc(describeCall(state.current_call))}</span></div>`);
+      } else if ('current_call' in state) {
+        parts.push(`<div class="row"><span class="key">当前叫数</span><span>—</span></div>`);
+      }
+
+      // 叫数历史（含开盅、回合超时）
       if (Array.isArray(state.call_history) && state.call_history.length) {
+        parts.push(`<div class="row"><span class="key">叫数历史</span><span></span></div>`);
         parts.push(state.call_history.map((call) => {
           const who = call.player_name ?? call.player ?? '?';
-          const what = call.quantity > 0 ? `${call.quantity}×${call.face}` : '—';
           const message = call.message ? `<span class="msg">"${esc(call.message)}"</span>` : '';
           return `<div class="row"><span class="key">${esc(who)}</span>
-        <span>${esc(what)}</span>${message}</div>`;
+        <span>${esc(describeHistoryEvent(call))}</span>${message}</div>`;
         }).join(''));
       }
 
-      // 关键值摘要
-      const summary = [];
-      for (const key of ['phase', 'status', 'target', 'current_turn', 'winner', 'loser']) {
-        if (state[key] != null) summary.push(`${key}=${JSON.stringify(state[key])}`);
-      }
-      if (summary.length) {
-        parts.unshift(`<div class="row"><span class="key">摘要</span>
-      <span>${esc(summary.join('  '))}</span></div>`);
+      // 猜测历史（单人游戏常见）
+      if (Array.isArray(state.guesses) && state.guesses.length) {
+        const max = typeof state.max_attempts === 'number' ? `/${state.max_attempts}` : '';
+        parts.push(`<div class="row"><span class="key">猜测历史（${state.guesses.length}${max}）</span>
+      <span>${state.guesses.map((guess) => {
+          const number = esc(guess.number);
+          const hint = esc(hintOf(guess.result));
+          return hint ? `${number} ${hint}` : number;
+        }).join('，')}</span></div>`);
       }
 
       // 其余字段原样列出
@@ -444,7 +585,70 @@
       <span>${esc(JSON.stringify(value))}</span></div>`);
       }
 
-      return parts.length ? parts.join('') : '<div class="empty">暂无数据</div>';
+      // 空状态也渲染一行"对局 —"：至少让运维看到面板是活的，而不是一片空白。
+      if (!parts.length) {
+        parts.push(`<div class="row"><span class="key">对局</span><span>—</span></div>`);
+      }
+
+      return parts.join('') || '<div class="empty">暂无数据</div>';
+
+    }
+
+    // 一条历史记录的文字。
+    //
+    // 三种事件靠**结构化字段**区分，不靠 message 的文案：
+    // - 叫数：`actual` 为空，`quantity/face` 就是叫的那一手；
+    // - 开盅：`actual` 有值，`quantity/face` 是**被开的那一手**（core 现在会带上）；
+    // - 回合超时：`quantity/face` 是被作废的那一手，没有 `actual`，message 写明超时。
+    //
+    // 改前 core 把开盅序列化成 `quantity: 0, face: 0`，页面只能靠 message
+    // 以「开！」开头去猜——那一行因此永远显示成 `—`。
+    function isChallengeEvent(call) {
+      if (call.actual != null && Number.isFinite(Number(call.actual))) return true;
+      return typeof call.message === 'string' && call.message.startsWith('开！');
+    }
+
+    function isTimeoutEvent(call) {
+      return typeof call.message === 'string' && call.message.includes('超时');
+    }
+
+    // 这一手叫了多少 —— 开盅时显示被开的那一手。
+    //
+    // 返回**纯文本**（不转义）：调用方拼进 innerHTML 时统一过 `esc()`。
+    function bidText(call) {
+      const quantity = Number(call.quantity);
+      const face = Number(call.face);
+      if (!(quantity > 0) || !(face > 0)) return null;
+      return `${quantity}×${face}`;
+    }
+
+    // 同样返回纯文本。
+    function describeHistoryEvent(call) {
+      const bid = bidText(call);
+      if (isChallengeEvent(call)) {
+        const actual = call.actual != null ? `实际 ${call.actual} 个` : '';
+        const verdict = call.actual == null || !(Number(call.quantity) > 0)
+          ? ''
+          : Number(call.actual) >= Number(call.quantity) ? '成立' : '不成立';
+        const parts = [bid ? `叫 ${bid}` : '', actual, verdict].filter(Boolean);
+        return `开盅（${parts.join('，')}）`;
+      }
+      if (isTimeoutEvent(call)) {
+        return bid ? `超时判负（作废 ${bid}）` : '超时判负';
+      }
+      return bid ?? '—';
+    }
+
+    // 当前叫数 → **纯文本**，由调用方统一转义。
+    //
+    // `who` 与 `message` 都直接来自 Agent（玩家名、bluff 留言），这个页面是唯一
+    // 能看到 target / all_dice 的地方，注入等于把秘密交给攻击者。`admin.rs` 里的
+    // `the_dashboard_escapes_before_inner_html` 盯着调用点那一层。
+    function describeCall(call) {
+      const who = call.player_name ?? (call.player != null ? `#${call.player}` : '?');
+      const what = bidText(call) ?? describeHistoryEvent(call);
+      const message = call.message ? ` "${call.message}"` : '';
+      return `${who} 叫 ${what}${message}`;
     }
 
     // ── WebSocket ──

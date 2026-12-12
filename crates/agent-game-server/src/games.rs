@@ -11,7 +11,7 @@ use agent_game_server_core::budget::resolve_budget;
 use agent_game_server_core::identity::check_player_identity;
 use agent_game_server_core::wait::wait_for;
 use agent_game_server_core::{
-    ActionParams, CreateParams, GameManager, PlayerView, Session, SessionNotFound,
+    ActionParams, CreateParams, EngineError, GameManager, PlayerView, Session, SessionNotFound,
 };
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -146,8 +146,8 @@ pub async fn game_public_state(
 
 /// `GET /api/v1/games/{session_id}/players/{player_index}`
 ///
-/// 玩家视角，含私有信息。多人引擎要求 `X-Player-Token`。**立即返回，不等待。**
-/// 单人引擎没有玩家列表，保持开放（与人身份校验的共享实现一致）。
+/// 玩家视角，含私有信息。多人引擎要求 `X-Player-Token`。单人引擎没有玩家列表，
+/// 保持开放（与人身份校验的共享实现一致）。
 pub async fn player_state(
     State(state): State<AppState>,
     Path((id, player_index)): Path<(String, usize)>,
@@ -163,9 +163,41 @@ pub async fn player_state(
     if let Some(tokens) = engine.player_tokens() {
         check_player_identity(Some(&tokens), Some(player_index), token.as_deref())?;
     }
+    drop(engine);
+    check_single_player_identity(&session, Some(player_index), token.as_deref()).await?;
+
+    let engine = session.engine.lock().await;
     let view = engine.player_view(Some(player_index))?;
     drop(engine);
     Ok(Json(view.to_json()))
+}
+
+/// 单人局是否带了身份。
+///
+/// 单人局没有"MCP 那样的连接级缓存"可依赖，REST 客户端要表明"我是这一局的
+/// 主人"只能靠 token。但**带了就得对**：一个陌生 token 必须被拒，不能因为
+/// 单人引擎声明"没有玩家列表"就放行。
+///
+/// 期望值取引擎自己认的那一份（`player_tokens`）。引擎若不暴露玩家列表，
+/// 这里无从比较——保持旧行为（放行），由 `player_tokens()` 的文档说明这个边界。
+async fn check_single_player_identity(
+    session: &Arc<Session>,
+    player_index: Option<usize>,
+    player_token: Option<&str>,
+) -> Result<(), EngineError> {
+    let Some(presented) = player_token.filter(|token| !token.is_empty()) else {
+        return Ok(());
+    };
+    let tokens = session.engine.lock().await.player_tokens();
+    let Some(tokens) = tokens else {
+        return Ok(());
+    };
+    if player_index.is_some_and(|index| index >= tokens.len()) {
+        return Err(EngineError::NotFound(
+            player_index.unwrap_or_default().to_string(),
+        ));
+    }
+    check_player_identity(Some(&tokens), player_index.or(Some(0)), Some(presented))
 }
 
 /// `POST /api/v1/games/{session_id}/actions`
@@ -241,6 +273,8 @@ async fn state_action(
     let args = ActionParams::new(params);
     let player_index = args.player_index()?;
     let player_token = args.player_token()?.map(ToOwned::to_owned);
+    // 原样带给引擎：`handle_action` 读 `player_index`，多人引擎靠它取视角。
+    let engine_args = args.clone();
 
     let budget = resolve_budget(
         raw_timeout.as_ref(),
@@ -257,6 +291,7 @@ async fn state_action(
         }
         (engine.signal(), player_index.unwrap_or(0))
     };
+    check_single_player_identity(session, player_index, player_token.as_deref()).await?;
 
     if budget > 0.0 {
         wait_for(&signal, std::time::Duration::from_secs_f64(budget), || {
@@ -269,9 +304,11 @@ async fn state_action(
     // 等待期间可能有对局因超时结束，立即结算，不必等后台轮询
     state.manager.check_timeouts(Instant::now()).await;
 
-    let engine = session.engine.lock().await;
-    let view = engine.player_view(player_index)?;
-    drop(engine);
+    // 走 `manager.act("state")` 而不是直接 `player_view`：`state` 的提示词是
+    // "当前快照"，与 `guess` 的即时反馈是两份文案，这份区别住在引擎里。
+    // 这里直接 `player_view` 会绕过它，于是 REST 的 `state` 和 `guess` 返回
+    // 一模一样的文本——MCP 侧却已经分开，同一动作在两条通道上语义分叉。
+    let view = state.manager.act(session, "state", engine_args).await?;
     Ok(Json(response_body(session, &view)))
 }
 
