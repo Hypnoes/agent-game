@@ -1,8 +1,11 @@
-//! Admin 端点与仪表盘。
+//! Admin 端点与观战大厅。
 //!
-//! 这里是**唯一**能看到秘密信息（`target` / `all_dice`）的出口，全部强制
-//! `X-Admin-Token`。Admin token 在启动时解析一次：有 `AGENT_GAME_ADMIN_TOKEN`
-//! 就用它，没有就随机生成，绝不退化成"不设 token 就不校验"。
+//! 这里是**唯一**能看到秘密信息（`target` / 底牌 / 骰面 / `seed`）的出口，全部
+//! 强制 `X-Admin-Token`。Admin token 在启动时解析一次：有
+//! `AGENT_GAME_ADMIN_TOKEN` 就用它，没有就随机生成，绝不退化成"不设 token 就不校验"。
+//!
+//! `/admin` 返回的页面是**只读**观战台：它只调列表接口与推送通道，不发任何写
+//! 请求——`/api/v1/games/{id}/actions` 是 Agent 的入口，观战的一端不该握有它。
 
 use std::sync::Arc;
 
@@ -19,7 +22,7 @@ use crate::broadcast::AdminBroadcast;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// 仪表盘页面（编译期内置）。
+/// 观战大厅页面（编译期内置）。
 const DASHBOARD: &str = include_str!("templates/admin.html");
 
 /// 从请求头取 admin token。
@@ -57,10 +60,18 @@ pub async fn list_games(
         .into_iter()
         .map(|snapshot| snapshot.to_json())
         .collect();
-    Ok(Json(json!({ "games": rows })))
+    // 列表信封带一个锚点：`created_at` 是距进程启动的偏移，页面要加回绝对时间
+    // 才能显示开局钟点。让页面自己反推就只能假设"最新那局刚刚开局"。
+    Ok(Json(json!({
+        "games": rows,
+        "process_started_at": state.started_at_unix_ms(),
+    })))
 }
 
-/// `GET /api/v1/admin/games/{session_id}` —— 秘密信息唯一的出口。
+/// `GET /api/v1/admin/games/{session_id}` —— 单局详情。
+///
+/// 秘密的出口是**整个 admin 面**：列表的元素里也带同一份 `admin_view`，
+/// 所以两者都必须过 `require_admin`，不要拿"列表不含秘密"当假设。
 pub async fn game_detail(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
@@ -107,6 +118,10 @@ pub struct DashboardQuery {
 /// 页面本身不含秘密，但也不能把 token 交给匿名访问者：
 /// - `?token=` 匹配，或 `X-Admin-Token` 头匹配 → 注入 `window.ADMIN_TOKEN`，页面能拉数据
 /// - 都没带或带错 → 仍返回页面骨架，但它发起的 API 调用会 403
+///
+/// "会 403"有个例外：凭证一旦成功注入，页面会把它存进本标签页的
+/// `sessionStorage` 并在地址栏里抹掉 token。同一个标签页之后再打开不带
+/// `?token=` 的 `/admin`，页面仍能拉到数据——这是刷新页面要能继续看的前提。
 ///
 /// 这样既不泄露 token，又不把"缺 token"伪装成 404——运维一眼能看出是没给凭证，
 /// 而不是服务挂了。
@@ -202,6 +217,18 @@ pub fn manager_of(state: &AppState) -> &Arc<GameManager> {
 mod tests {
     use super::*;
 
+    /// 只看**代码行**。
+    ///
+    /// 页面里刻意留了注释解释"为什么必须这样写"，那些注释会提到旧字段名、
+    /// 旧写法与游戏名，扫进来就是误报。
+    fn code() -> String {
+        DASHBOARD
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn admin_token_header_is_read_only_when_non_empty() {
         let mut headers = HeaderMap::new();
@@ -228,31 +255,24 @@ mod tests {
     }
 
     #[test]
-    fn the_dashboard_ships_the_escape_helper() {
-        // 玩家名与叫数留言直接来自 Agent，拼进 innerHTML 前必须转义
+    fn the_spectator_page_ships_the_escape_helper() {
+        // 玩家名、叫数留言、引擎的日志文案都直接来自 Agent，拼进 innerHTML
+        // 前必须转义。
         assert!(DASHBOARD.contains("function esc("));
-        assert!(DASHBOARD.contains("textContent") || DASHBOARD.contains("esc("));
+        assert!(DASHBOARD.contains("replace(/</g"));
     }
 
     #[test]
-    fn the_dashboard_reads_the_token_from_the_injected_global() {
+    fn the_spectator_page_reads_the_token_from_the_injected_global() {
         assert!(DASHBOARD.contains("window.ADMIN_TOKEN"));
     }
 
     #[test]
-    fn the_dashboard_hardcodes_no_game_names_or_phases() {
+    fn the_spectator_page_hardcodes_no_game_names_or_phases() {
         // 旧版有两张硬编码表：`TYPE_LABEL`（游戏名）与一张状态优先级表。
         // 它们让"零改动加游戏"名不副实——新游戏必须回来改这个文件。
         // 展示名改由服务端下发（`display_name`），状态只分进行中/已结束。
-        //
-        // 只检查**代码**，不检查注释：页面里刻意留了一段说明"旧版为什么这样不行"，
-        // 那段注释里会出现旧名字。
-        let code: Vec<&str> = DASHBOARD
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect();
-        let code = code.join("\n");
-
+        let code = code();
         for forbidden in ["TYPE_LABEL", "STATUS_ORDER", "猜数字", "大话骰", "🔢", "🎲"] {
             assert!(
                 !code.contains(forbidden),
@@ -262,13 +282,106 @@ mod tests {
     }
 
     #[test]
-    fn the_dashboard_escapes_before_inner_html() {
-        // 每个 `innerHTML =` 赋值里出现的插值都必须先经过 `esc(`。
-        // 完全精确的检查需要解析 JS，这里退一步：盯住**来自 Agent 的那些字段**，
-        // 并且只在**含 HTML 标签的行**上禁止裸插——纯文本构建函数里拼字符串是
-        // 没问题的，只要它的输出在调用点整体 `esc()`（见下面的正向断言）。
+    fn the_spectator_page_never_writes() {
+        // 观战台是**只读**的。`/api/v1/games/{id}/actions` 是 Agent 的入口，
+        // 页面不伸手：它会被投到大屏上、被截图贴进群里，一个误触就是替别人
+        // 走了一步（那种 bug 在观战现场无法解释，也撤不回来）。
         //
-        // 不盯 `${state.max_attempts}` / `${state.current_turn}` 这类：它们是引擎
+        // 只允许两个 GET：列表（带 state）与推送信号。详情接口不读——列表
+        // 已经带回同一份 `state`，多打一个接口只会多一处"两边不一致"。
+        let code = code();
+        for forbidden in [
+            "/actions",
+            "prompts/reload",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "观战页面不该出现 {forbidden}——它没有写操作"
+            );
+        }
+        // 黑名单只能证明"没写这些"，证明不了"只读两个接口"。这里正向钉住
+        // 端点数：新增一个接口必须同时改这条断言，而那是一次有意识的决定。
+        let endpoints = code.matches("'/api/").count() + code.matches("\"/api/").count();
+        assert_eq!(
+            endpoints, 2,
+            "观战页面只该有两个接口字面量（列表 + 推送），实际：{code}"
+        );
+    }
+
+    #[test]
+    fn secrets_are_read_through_one_gate() {
+        // 秘密字段（牌面 / 骰面 / 牌堆 / 随机种子 / 目标数字）只许经
+        // `secretOf`（受开关控制，关掉返回 null）与 `secretCount`（只给张数）
+        // 读取。散着读就会有人漏掉开关，而"漏掉"在页面上不会报错——它只是
+        // 把牌面漏给正在看转播的人。
+        //
+        // 张数与牌面必须分开：每人几张牌是桌面公开信息，牌面不是。
+        let code = code();
+        for secret in ["'hole_cards'", "'all_dice'", "'deck'", "'seed'", "'target'"] {
+            for line in code.lines() {
+                if !line.contains(secret) {
+                    continue;
+                }
+                assert!(
+                    line.contains("secretOf(") || line.contains("secretCount("),
+                    "{secret} 必须经由 secretOf / secretCount 读取：{line}"
+                );
+            }
+        }
+        // 引号写法只挡住一半：`state.hole_cards` 或 `state['target']` 根本不含
+        // 那个带引号的字面量。这两种读法也要一条不剩，否则"只有一个取值口"
+        // 只是当下恰好如此。
+        for key in ["hole_cards", "all_dice", "deck", "seed", "target"] {
+            for bypass in [
+                format!("state.{key}"),
+                format!("state['{key}']"),
+                format!("state[\"{key}\"]"),
+            ] {
+                assert!(
+                    !code.contains(&bypass),
+                    "{bypass} 绕过了 secretOf / secretCount"
+                );
+            }
+        }
+        assert!(DASHBOARD.contains("function secretOf(state, key, index)"));
+        assert!(DASHBOARD.contains("function secretCount(state, key, index)"));
+        // 开关本身必须真的生效，否则上面两个函数只是改名而已
+        assert!(DASHBOARD.contains("if (!view.secrets) return null;"));
+    }
+
+    #[test]
+    fn the_spectator_page_recognises_structure_not_games() {
+        // 桌面、座位、事件流都是从**状态的形状**推出来的，不是从游戏名分支。
+        for required in [
+            "state.players",
+            "state.board",
+            "state.current_turn",
+            "state.action_log",
+            "state.call_history",
+            "state.guesses",
+            "state.last_hand",
+        ] {
+            assert!(
+                DASHBOARD.contains(required),
+                "页面缺少对 {required} 的结构识别"
+            );
+        }
+        // 认不出的字段必须还有出口，否则新引擎的状态只能靠改页面才看得见。
+        assert!(DASHBOARD.contains("JSON.stringify(state"));
+    }
+
+    #[test]
+    fn the_spectator_page_escapes_before_inner_html() {
+        // 每个 `innerHTML =` 赋值里出现的插值都必须先经过 `esc(`。
+        // 完全精确的检查需要解析 JS，这里退一步：盯住**来自 Agent 的那些
+        // 字段**，并且只在**含 HTML 标签的行**上禁止裸插——纯文本构建函数里
+        // 拼字符串是没问题的，只要它的输出在调用点整体 `esc()`。
+        //
+        // 不盯 `${state.max_attempts}` / `${seat.index}` 这类：它们是引擎
         // 自己产生的数字，不是外部输入。
         for suspicious in [
             "${call.message}",
@@ -276,6 +389,10 @@ mod tests {
             "${game.display_name}",
             "${name}",
             "${who}",
+            "${seat.name}",
+            "${item.text}",
+            "${item.note}",
+            "${entry.label}",
         ] {
             for line in DASHBOARD.lines() {
                 if !line.contains(suspicious) {
@@ -289,24 +406,58 @@ mod tests {
                 );
             }
         }
-        // 正向：玩家名、留言、字段值都走 esc
-        assert!(DASHBOARD.contains("esc(name)"));
-        assert!(DASHBOARD.contains("esc(call.message)"));
-        assert!(DASHBOARD.contains("esc(sid)"));
-        // `describeCall` / `describeHistoryEvent` 返回**纯文本**，转义责任在调用点：
-        // 它们的输出必须整体包在 `esc(...)` 里，否则玩家名与 bluff 留言会裸奔。
+        // 正向：每个来自 Agent 的字符串都在调用点整体转义。
+        for escaped in [
+            "esc(sid)",
+            "esc(seat.name)",
+            // 叫数横幅的留言：规范位置是 `last_message`，`call.message` 只是兼容
+            // 自己把留言塞进 current_call 的引擎；两者都直接来自 Agent。
+            "esc(sayText)",
+            "esc(item.note)",
+            "esc(seat.last)",
+            "esc(railSummary(game))",
+        ] {
+            assert!(DASHBOARD.contains(escaped), "缺少转义点 {escaped}");
+        }
         assert!(
-            DASHBOARD.contains("esc(describeCall("),
-            "describeCall 的调用点必须整体 esc()"
+            DASHBOARD.contains("state.last_message"),
+            "叫数横幅必须读引擎给的 last_message"
+        );
+        // 事件流的正文走 `richText`：它把牌面字符换成画出来的牌，**其余部分**
+        // 必须逐段 esc。少一个 `esc(buffer)` 就等于把整段引擎文案裸插进页面。
+        assert!(
+            DASHBOARD.contains("richText(item.text)"),
+            "事件流正文必须经 richText"
         );
         assert!(
-            DASHBOARD.contains("esc(describeHistoryEvent("),
-            "describeHistoryEvent 的调用点必须整体 esc()"
+            DASHBOARD.contains("return out + esc(buffer)"),
+            "richText 必须转义非牌面部分"
         );
+        assert!(
+            DASHBOARD.contains("out += esc(buffer)"),
+            "richText 遇到牌面时必须先转义已累积的文本"
+        );
+        // `describeHistoryEvent` / `railSummary` 返回**纯文本**，转义责任在调用点：
+        // 它们自己的输出不能被直接拼进 HTML 模板。已经被 `esc(...)` 整体包住的
+        // 行当然没问题——那正是要求。
+        for builder in ["describeHistoryEvent(", "railSummary("] {
+            let allowed = format!("esc({builder}");
+            for line in DASHBOARD.lines() {
+                if !line.contains(builder) || line.trim_start().starts_with("//") {
+                    continue;
+                }
+                if line.contains(&allowed) {
+                    continue;
+                }
+                let builds_html =
+                    line.contains("<span") || line.contains("<div") || line.contains("<td");
+                assert!(!builds_html, "{builder} 的输出不能直接进 HTML 模板：{line}");
+            }
+        }
     }
 
     #[test]
-    fn the_dashboard_uses_event_delegation_not_inline_handlers() {
+    fn the_spectator_page_uses_event_delegation_not_inline_handlers() {
         // 旧版把 session id 拼进 `onclick="showDetail('...')"`，那又是一处注入面。
         // 现在用 `data-id` + `addEventListener`。
         assert!(!DASHBOARD.contains("onclick="), "不该有内联事件处理器");
@@ -315,14 +466,18 @@ mod tests {
     }
 
     #[test]
-    fn the_dashboard_reads_only_the_documented_envelope() {
-        // 页面依赖的契约只有四项：列表信封的 `games`、每局的
-        // `session_id` / `display_name` / `state`。多依赖一项都是耦合。
+    fn the_spectator_page_reads_only_the_documented_envelope() {
+        // 页面依赖的契约只有这些：列表信封的 `games`、每局的
+        // `session_id` / `display_name` / `game_type` / `state` / `created_at`。
+        // 多依赖一项都是耦合，少一项就画不出舞台标题或开局时间。
         for required in [
             "body.games",
+            "body.process_started_at",
             "game.session_id",
             "game.display_name",
+            "game.game_type",
             "game.state",
+            "game.created_at",
         ] {
             assert!(DASHBOARD.contains(required), "页面缺少对 {required} 的读取");
         }

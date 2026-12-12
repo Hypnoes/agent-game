@@ -534,6 +534,15 @@ async fn the_admin_list_uses_the_envelope() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    // 记录里的 `created_at` 是"距进程启动的偏移"，观战页要靠这个锚点把它加回
+    // 绝对时间。少了它，页面只能假设"最新那局刚刚开局"，每刷新一次时间就漂一次。
+    let anchor = body["process_started_at"]
+        .as_u64()
+        .expect("列表信封必须带 process_started_at");
+    assert!(
+        anchor > 1_600_000_000_000,
+        "必须是 Unix 毫秒而不是进程内偏移：{anchor}"
+    );
     let rows = body["games"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     // 信封：框架字段在顶层，引擎状态在 state 里。

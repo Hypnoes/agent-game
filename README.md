@@ -67,10 +67,10 @@ cargo 在循环依赖检查处直接失败。这条约束尝试过用字符串�
 | `POST /api/v1/games/{id}/actions` | 执行动作；`action=state` 走阻塞等待 |
 | `GET /api/v1/games/{id}` | 公开视图，**不含**秘密字段 |
 | `GET /api/v1/games/{id}/players/{idx}` | 玩家视角；多人游戏需 `X-Player-Token` 头；立即返回 |
-| `GET /api/v1/admin/games` | 对局列表（需 `X-Admin-Token`） |
-| `GET /api/v1/admin/games/{id}` | 对局详情，**唯一**能看到秘密的出口 |
+| `GET /api/v1/admin/games` | 对局列表，每局带 `state`（含秘密；需 `X-Admin-Token`） |
+| `GET /api/v1/admin/games/{id}` | 单局详情（同样含秘密，留给脚本与人工排查） |
 | `POST /api/v1/admin/prompts/reload` | 提示词热重载 |
-| `GET /admin?token=` | 仪表盘；只在已出示正确 token 时注入 `window.ADMIN_TOKEN` |
+| `GET /admin?token=` | 观战大厅；只在已出示正确 token 时注入 `window.ADMIN_TOKEN` |
 | `WS /api/v1/admin/ws?token=` | 实时推送；浏览器不能设自定义头，token 走查询参数 |
 | `POST /mcp` | MCP over Streamable HTTP |
 
@@ -204,14 +204,32 @@ cargo mutants -p agent-game-server-core     # 变异测试
 | 大话骰 | 多人 | 吹牛/撒谎骰子，轮流叫数，1 百搭；3 人及以上时输一轮只掉一颗骰子，掉光才出局 |
 | 德州扑克 | 多人 | 无限注德州扑克，2-8 人；固定盲注 1/2，筹码面额 1/5/25；第一人用 `player_count` 与 `starting_stack_bb`（20-100 个大盲）定桌，盲注轮转、四个下注轮、边池结算、筹码淘汰，完成 50 手后按筹码判胜 |
 
-## 管理后台
+## 观战大厅（管理后台）
 
 http://localhost:8800/admin?token=&lt;ADMIN_TOKEN&gt;
 
-- Dashboard HTML（展示名由服务端下发，页面不硬编码任何游戏名）
-- `/api/v1/admin/games` 列表、`/api/v1/admin/games/{id}` 详情
+页面是一个**只读**观战台：左栏是在播对局（在播的在前，同组内按"最近有动作"排序），
+右侧舞台是选中那一局的桌面——座位卡（筹码、底牌、骰面、庄家与当前行动者）、
+公共牌与底池、当前叫数、事件流、上一手的摊牌明细。地址栏里的 `?game=<id>`
+就是这一桌的链接，可以发给别人（`?mask=1` 则一打开就是遮挡态）。链接**不含
+token**——凭证留在页面内存与会话存储里，对方需要自己的 token 才能拉到数据。
+
+- 按**状态的结构**渲染，不认游戏名：`players` 是数组就有座位（对象数组带筹码，
+  字符串数组只报名）、`board` 是数组就有公共牌、`hole_cards` / `all_dice` 是秘密
+  牌面、`action_log` / `call_history` / `guesses` 是事件流。新引擎接进来零改动就
+  能显示，认不出的字段进页面底部的"原始状态"
+- **只读**：页面不发任何写请求（`/actions` 是 Agent 的入口），只调
+  `GET /api/v1/admin/games` 与 `WS /api/v1/admin/ws`
+- 「上帝视角」开关：关掉后底牌、骰面、目标值与原始状态一并遮挡（转播 / 截图时用），
+  座位仍显示牌背张数——张数是桌面公开信息，牌面不是。公共牌与上一手的摊牌不遮：
+  那是引擎已经放进 `public_view` 的数据，观众本来就看得到
+- 实时：WebSocket 推送"状态变了"这个信号，页面再拉一次全量；断线自动退回 3 秒轮询
+
+其余 admin 端点：
+
+- `GET /api/v1/admin/games/{id}` 单局详情（页面不用它——列表信封已带 `state`，
+  它留给脚本与人工排查）
 - `POST /api/v1/admin/prompts/reload` 提示词热重载
-- `WS /api/v1/admin/ws` 实时推送（只推"状态变了"，不含内容）
 - 全部需 `X-Admin-Token`；`/admin` 只在请求方已出示该 token 时才把它注入页面
 
 `target` / `all_dice` / `seed` 这类秘密信息只能通过 `/api/v1/admin/*` 看到，

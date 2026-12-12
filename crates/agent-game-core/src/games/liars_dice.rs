@@ -211,6 +211,20 @@ pub enum HistoryEvent {
 }
 
 impl HistoryEvent {
+    /// 这条记录是哪一类事件：`bid` / `challenge` / `timeout`。
+    ///
+    /// 对外 JSON 里的 `kind` 字段。观战页靠它分派，**不靠 `message` 的文案**——
+    /// 文案里混着玩家自己写的 bluff 留言，按文案认类型等于让 Agent 决定
+    /// 自己在页面上显示成"叫数"还是"开盅"。
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Bid(_) => "bid",
+            Self::Challenge { .. } => "challenge",
+            Self::TurnTimeout { .. } => "timeout",
+        }
+    }
+
     /// 这条记录对应的玩家。
     #[must_use]
     pub fn player_idx(&self) -> usize {
@@ -1020,6 +1034,7 @@ impl LiarsDiceEngine {
                 // 开盅记录携带的是**被开那一手**的 quantity/face 与开盅者。
                 let (quantity, face) = event.quantity_and_face().unwrap_or((0, 0));
                 serde_json::json!({
+                    "kind": event.kind(),
                     "player": idx,
                     "player_name": self.player_name(idx),
                     "quantity": quantity,
@@ -1996,6 +2011,57 @@ mod tests {
         // 下家 P2 现在能正常加码（不再被"超过总数"锁死）
         engine.current_turn = 2;
         assert!(bid(&mut engine, 2, &tokens[2], 1, 3).is_ok());
+    }
+
+    #[test]
+    fn history_carries_a_structured_kind() {
+        // 观战页靠 `kind` 分派，不靠 `message`：那里面混着玩家自己写的留言，
+        // 按文案认类型等于让 Agent 决定自己显示成"叫数"还是"开盅"。
+        let (mut engine, tokens) = started(3, 2);
+        engine.current_turn = 0;
+        bid(&mut engine, 0, &tokens[0], 2, 3).unwrap();
+        let view = engine.public_view();
+        let history = view["call_history"].as_array().unwrap();
+        assert_eq!(history[0]["kind"], "bid", "叫数必须自报为 bid");
+
+        engine.current_turn = 1;
+        engine
+            .handle_action(
+                "challenge",
+                ActionParams::new(
+                    serde_json::json!({
+                        "player_index": 1,
+                        "player_token": tokens[1],
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        let view = engine.public_view();
+        let history = view["call_history"].as_array().unwrap();
+        assert_eq!(
+            history.last().unwrap()["kind"],
+            "challenge",
+            "开盅必须自报为 challenge"
+        );
+
+        // 第三种变体也要钉住：超时一旦被写成 "bid"，观战页会把一次超时
+        // 印成一次普通叫数（那一手实际上是被作废的）。
+        let (mut engine, tokens) = started(3, 2);
+        engine.current_turn = 0;
+        bid(&mut engine, 0, &tokens[0], 2, 3).unwrap();
+        engine
+            .check_timeout(Instant::now() + engine.turn_timeout() * 2)
+            .unwrap();
+        let view = engine.public_view();
+        let history = view["call_history"].as_array().unwrap();
+        assert_eq!(
+            history.last().unwrap()["kind"],
+            "timeout",
+            "超时必须自报为 timeout"
+        );
     }
 
     #[test]

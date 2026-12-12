@@ -4,18 +4,30 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>agent-game 管理后台</title>
+  <title>观战 · agent-game</title>
   <style>
+    /* ── 观战大厅 ──
+       观战的人绝大多数时间只盯着一局，所以布局是"左栏在播列表 + 右侧舞台"，
+       而不是一张把所有字段压成一行单元格的表格。列表回答"现在有什么可看"，
+       舞台回答"这一局正在发生什么"。
+
+       配色不按游戏名区分：`--accent` 由 `game_type` 字符串算出来（见 hueOf），
+       新游戏接进来就有自己的颜色，页面不用为它加一行。 */
     :root {
-      --bg: #0d1117;
-      --card: #161b22;
-      --border: #30363d;
-      --text: #c9d1d9;
-      --muted: #8b949e;
+      --bg: #0a0e13;
+      --bg-soft: #0d1319;
+      --card: #121a23;
+      --card-hi: #17212c;
+      --border: #1f2c3a;
+      --border-hi: #2c3d51;
+      --text: #d8e1eb;
+      --muted: #8593a5;
+      --dim: #5b6877;
       --green: #3fb950;
-      --red: #f85149;
-      --blue: #58a6ff;
-      --purple: #bc8cff;
+      --red: #f0524b;
+      --amber: #e3b341;
+      --accent: #58a6ff;
+      --seat: #58a6ff;
     }
 
     * {
@@ -24,40 +36,160 @@
       box-sizing: border-box;
     }
 
+    html,
     body {
-      background: var(--bg);
+      height: 100%;
+    }
+
+    body {
+      background:
+        radial-gradient(1200px 600px at 20% -10%, #16202b 0%, transparent 60%),
+        var(--bg);
       color: var(--text);
-      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      padding: 24px;
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      overflow: hidden;
     }
 
-    h1 {
-      font-size: 20px;
-      margin-bottom: 4px;
-      color: var(--blue);
+    code,
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
 
-    .subtitle {
-      color: var(--muted);
+    /* ── 骨架 ── */
+    .shell {
+      display: grid;
+      grid-template-columns: 300px minmax(0, 1fr);
+      grid-template-rows: auto minmax(0, 1fr);
+      grid-template-areas:
+        "top top"
+        "rail stage";
+      height: 100vh;
+      height: 100dvh;
+    }
+
+    .topbar {
+      grid-area: top;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 10px 18px;
+      border-bottom: 1px solid var(--border);
+      background: #0b1016ee;
+      backdrop-filter: blur(6px);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 178px;
+    }
+
+    .brand-mark {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      color: #0a0e13;
+      background: linear-gradient(140deg, #6ab7ff, #3f7fd6);
+      font-size: 15px;
+      font-weight: 700;
+    }
+
+    .brand-title {
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: .04em;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: var(--dim);
+      letter-spacing: .08em;
+    }
+
+    .topbar-stats {
+      display: flex;
+      gap: 14px;
       font-size: 12px;
-      margin-bottom: 16px;
+      color: var(--muted);
+    }
+
+    .topbar-stats b {
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+      font-size: 15px;
+      margin-right: 3px;
+    }
+
+    .topbar-actions {
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* 开关：`.on` 同时表达"已开启"与"当前生效"。
+       `aria-pressed` 与 `.on` 是同一份事实，拷屏给不了语义，所以两者都写。 */
+    .toggle {
+      appearance: none;
+      border: 1px solid var(--border-hi);
+      background: var(--card);
+      color: var(--muted);
+      font: inherit;
+      font-size: 12px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: color .15s, border-color .15s, background .15s;
+    }
+
+    .toggle:hover {
+      color: var(--text);
+      border-color: var(--dim);
+    }
+
+    .toggle.on {
+      color: #cfe6ff;
+      border-color: #2f6ea8;
+      background: #12283c;
+    }
+
+    .conn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      padding-left: 6px;
+      min-width: 96px;
     }
 
     .dot {
-      display: inline-block;
-      width: 8px;
-      height: 8px;
+      width: 7px;
+      height: 7px;
       border-radius: 50%;
-      margin-right: 6px;
+      background: var(--dim);
+      flex: none;
     }
 
     .dot.live {
       background: var(--green);
-      animation: pulse 2s infinite;
+      box-shadow: 0 0 0 3px #3fb95026;
+      animation: pulse 2.4s infinite;
+    }
+
+    .dot.warn {
+      background: var(--amber);
     }
 
     .dot.dead {
       background: var(--red);
+    }
+
+    .dot.pulse {
+      animation: flash .5s ease-out;
     }
 
     @keyframes pulse {
@@ -68,234 +200,1016 @@
       }
 
       50% {
-        opacity: .3
+        opacity: .35
       }
     }
 
-    table {
-      width: 100%;
-      border-collapse: collapse;
-    }
-
-    th,
-    td {
-      padding: 8px 12px;
-      text-align: left;
-      border-bottom: 1px solid var(--border);
-    }
-
-    th {
-      color: var(--muted);
-      font-weight: 500;
-      font-size: 12px;
-      text-transform: uppercase;
-    }
-
-    tr:hover {
-      background: var(--card);
-    }
-
-    .status {
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 10px;
-      font-size: 12px;
-    }
-
-    /* 状态配色不列具体名字：新游戏可以有任意终态（draw、aborted…），
-       页面只区分"还在进行"与"已结束"两类。 */
-    .status.live {
-      background: #1f6feb33;
-      color: var(--blue);
-    }
-
-    .status.done {
-      background: #3fb95033;
-      color: var(--green);
-    }
-
-    .game-type {
-      display: inline-block;
-      padding: 2px 6px;
-      border-radius: 6px;
-      font-size: 11px;
-      background: var(--purple);
-      color: #fff;
-    }
-
-    .detail-panel {
-      margin-top: 16px;
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 16px;
-      display: none;
-    }
-
-    .detail-panel.active {
-      display: block;
-    }
-
-    .detail-title {
-      font-size: 16px;
-      margin-bottom: 12px;
-      color: var(--text);
-    }
-
-    .row {
-      display: flex;
-      gap: 12px;
-      padding: 6px 0;
-      border-bottom: 1px solid var(--border);
-      font-family: ui-monospace, monospace;
-      font-size: 13px;
-      align-items: baseline;
-    }
-
-    .row .key {
-      color: var(--blue);
-      min-width: 120px;
-    }
-
-    .row .msg {
-      color: var(--muted);
-      font-style: italic;
-      margin-left: auto;
-    }
-
-    .dice {
-      display: flex;
-      gap: 12px;
-      flex-wrap: wrap;
-      margin: 8px 0;
-    }
-
-    .dice .seat {
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 8px 12px;
-    }
-
-    .dice .seat .name {
-      color: var(--blue);
-      font-size: 12px;
-      margin-bottom: 4px;
-    }
-
-    .dice .seat .faces {
-      font-family: ui-monospace, monospace;
-      font-size: 16px;
-      letter-spacing: 4px;
-    }
-
-    .empty {
-      color: var(--muted);
-      padding: 24px;
-      text-align: center;
-    }
-
-    .error {
-      color: var(--red);
-      padding: 12px;
-    }
-
-    .time-cell {
-      font-size: 12px;
-      color: var(--muted);
-    }
-
-    .event-badge {
-      position: fixed;
-      top: 16px;
-      right: 16px;
-      background: var(--blue);
-      color: #fff;
-      padding: 4px 10px;
-      border-radius: 10px;
-      font-size: 11px;
-      display: none;
-    }
-
-    .event-badge.show {
-      display: block;
-      animation: fadeOut 1.5s ease-out forwards;
-    }
-
-    @keyframes fadeOut {
+    @keyframes flash {
       0% {
-        opacity: 1
-      }
-
-      80% {
-        opacity: 0
+        transform: scale(1.9);
+        background: #fff;
       }
 
       100% {
+        transform: scale(1);
+      }
+    }
+
+    /* ── 左栏 ── */
+    .rail {
+      grid-area: rail;
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: #0b1118;
+    }
+
+    .rail-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      padding: 12px 16px 8px;
+      font-size: 11px;
+      letter-spacing: .1em;
+      color: var(--dim);
+      text-transform: uppercase;
+    }
+
+    .rail-list {
+      overflow-y: auto;
+      padding: 0 10px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .game-card {
+      position: relative;
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 10px;
+      background: var(--card);
+      padding: 10px 12px;
+      cursor: pointer;
+      transition: background .15s, border-color .15s, transform .15s;
+    }
+
+    .game-card:hover {
+      background: var(--card-hi);
+      border-color: var(--border-hi);
+      border-left-color: var(--accent);
+    }
+
+    .game-card.active {
+      background: var(--card-hi);
+      border-color: var(--accent);
+      box-shadow: inset 0 0 0 1px #58a6ff33;
+    }
+
+    .game-card.done {
+      opacity: .58;
+    }
+
+    .game-card .row1 {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+
+    .game-card .name {
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .game-card .phase {
+      margin-left: auto;
+      font-size: 10px;
+      letter-spacing: .04em;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--border-hi);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .game-card .phase.live {
+      color: #9fd2ff;
+      border-color: #2f6ea8;
+      background: #12283c;
+    }
+
+    .game-card .summary {
+      font-size: 12px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .game-card .stamp {
+      margin-top: 5px;
+      font-size: 11px;
+      color: var(--dim);
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .game-card .stamp .hot {
+      color: var(--green);
+    }
+
+    .rail-empty,
+    .rail-error {
+      margin: 6px;
+      padding: 18px 12px;
+      border: 1px dashed var(--border-hi);
+      border-radius: 10px;
+      color: var(--dim);
+      font-size: 12px;
+      text-align: center;
+      line-height: 1.7;
+    }
+
+    .rail-error {
+      border-style: solid;
+      border-color: #5a2b2b;
+      background: #1d1113;
+      color: #f0a9a5;
+      text-align: left;
+    }
+
+    .rail-error code {
+      color: #ffd9d6;
+    }
+
+    /* ── 舞台 ── */
+    .stage {
+      grid-area: stage;
+      min-width: 0;
+      overflow-y: auto;
+      padding: 20px 22px 64px;
+    }
+
+    .stage-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .stage-head .title {
+      font-size: 19px;
+      font-weight: 600;
+      letter-spacing: .01em;
+    }
+
+    .badge {
+      font-size: 12px;
+      padding: 2px 9px;
+      border-radius: 6px;
+      color: #0a0e13;
+      background: var(--accent);
+      font-weight: 600;
+    }
+
+    .pill {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border-hi);
+      color: var(--muted);
+      letter-spacing: .04em;
+    }
+
+    .pill.live {
+      color: #9fd2ff;
+      border-color: #2f6ea8;
+      background: #12283c;
+    }
+
+    .pill.done {
+      color: #a5e8ac;
+      border-color: #2d6b36;
+      background: #10241a;
+    }
+
+    .sid {
+      font-size: 11px;
+      color: var(--dim);
+      padding: 2px 7px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg-soft);
+    }
+
+    .stage-meta {
+      margin-left: auto;
+      display: flex;
+      gap: 14px;
+      font-size: 12px;
+      color: var(--dim);
+    }
+
+    .panel {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--card);
+      padding: 14px 16px;
+      margin-bottom: 12px;
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 11px;
+      letter-spacing: .1em;
+      color: var(--dim);
+      text-transform: uppercase;
+      margin-bottom: 10px;
+    }
+
+    .panel-head .note {
+      margin-left: auto;
+      letter-spacing: 0;
+      text-transform: none;
+      font-size: 11px;
+      color: var(--dim);
+    }
+
+    /* 指标条：一眼看全"这一局的几个数"。 */
+    .metrics {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .metric {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--bg-soft);
+      padding: 8px 13px;
+      min-width: 84px;
+    }
+
+    .metric .k {
+      font-size: 10px;
+      letter-spacing: .09em;
+      color: var(--dim);
+      text-transform: uppercase;
+    }
+
+    .metric .v {
+      font-size: 19px;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.25;
+    }
+
+    .metric .v small {
+      font-size: 12px;
+      color: var(--muted);
+      margin-left: 3px;
+    }
+
+    /* 桌面中心：公共牌 / 底池 / 当前叫数 */
+    .center {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px 22px;
+      padding: 14px 16px;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      background:
+        radial-gradient(600px 160px at 50% 0%, #1b2836 0%, transparent 70%),
+        #0f1620;
+      margin-bottom: 12px;
+    }
+
+    .center-label {
+      font-size: 10px;
+      letter-spacing: .1em;
+      color: var(--dim);
+      text-transform: uppercase;
+      margin-bottom: 5px;
+    }
+
+    .cards {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .card {
+      width: 38px;
+      height: 52px;
+      border-radius: 7px;
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 1px;
+      line-height: 1;
+      background: linear-gradient(180deg, #fbf9f4, #ece7dc);
+      color: #151a20;
+      box-shadow: 0 3px 8px #00000059, inset 0 0 0 1px #ffffff99;
+      user-select: none;
+    }
+
+    .card .rank {
+      font-size: 17px;
+      font-weight: 600;
+    }
+
+    .card .suit {
+      font-size: 14px;
+    }
+
+    .card.red {
+      color: #c4372f;
+    }
+
+    /* 牌背与"认不出的牌"共用一套壳，免得两者在页面上长得不一样 */
+    .card.back {
+      background:
+        repeating-linear-gradient(45deg, #24384f 0 6px, #1b2a3c 6px 12px);
+      box-shadow: inset 0 0 0 1px #35506e;
+    }
+
+    .card.plain {
+      font-size: 11px;
+      color: #3a4148;
+      overflow: hidden;
+    }
+
+    .card.mini {
+      width: 21px;
+      height: 28px;
+      border-radius: 4px;
+      gap: 0;
+      box-shadow: 0 1px 3px #0000004d;
+      vertical-align: -4px;
+    }
+
+    .card.mini .rank {
+      font-size: 11px;
+    }
+
+    .card.mini .suit {
+      font-size: 9px;
+    }
+
+    .die {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      padding: 5px;
+      display: inline-grid;
+      grid-template-columns: repeat(3, 1fr);
+      grid-template-rows: repeat(3, 1fr);
+      gap: 2px;
+      background: linear-gradient(180deg, #f5f3ec, #ddd9cf);
+      box-shadow: 0 2px 6px #00000047;
+      user-select: none;
+    }
+
+    .die i {
+      border-radius: 50%;
+      background: transparent;
+    }
+
+    .die i.on {
+      background: #1a1f26;
+    }
+
+    .die.plain {
+      display: inline-grid;
+      place-items: center;
+      font-size: 12px;
+      color: #33383f;
+    }
+
+    .empty-slot {
+      width: 38px;
+      height: 52px;
+      border-radius: 7px;
+      border: 1px dashed var(--border-hi);
+      background: #0b1017;
+    }
+    .pot {
+      font-size: 26px;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.2;
+    }
+
+    /* 搜索范围条：把"猜过的数落在哪、目标在哪"画成一条轴。
+       只看事件流里的一串数字看不出收敛趋势，落在轴上一眼就明白。 */
+    .range {
+      position: relative;
+      height: 44px;
+      margin: 2px 0 -4px;
+    }
+
+    .range-track {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 20px;
+      height: 4px;
+      border-radius: 3px;
+      background: linear-gradient(90deg, #1b2734, #26374a);
+    }
+
+    .mark {
+      position: absolute;
+      top: 9px;
+      width: 2px;
+      height: 26px;
+      border-radius: 1px;
+      background: var(--accent);
+      opacity: .5;
+      transform: translateX(-50%);
+    }
+
+    .mark.last {
+      top: 5px;
+      width: 3px;
+      height: 34px;
+      opacity: 1;
+      box-shadow: 0 0 12px -2px var(--accent);
+    }
+
+    .mark.answer {
+      top: 5px;
+      width: 3px;
+      height: 34px;
+      background: var(--green);
+      opacity: .95;
+      box-shadow: 0 0 14px -2px var(--green);
+    }
+
+    .sub {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    /* 当前叫数：这一局最该被看见的一行。 */
+    .call {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 12px 18px;
+      border-radius: 14px;
+      margin-bottom: 12px;
+      border: 1px solid #2f6ea8;
+      background: linear-gradient(90deg, #12283c, #0f1620 70%);
+      flex-wrap: wrap;
+    }
+
+    .call .who {
+      font-size: 13px;
+      color: #9fd2ff;
+    }
+
+    .call .what {
+      font-size: 30px;
+      font-weight: 600;
+      letter-spacing: .04em;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .call .say {
+      font-size: 13px;
+      color: var(--muted);
+      font-style: italic;
+      max-width: 46ch;
+    }
+
+    /* ── 座位 ── */
+    .seats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(178px, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .seat {
+      position: relative;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--card);
+      padding: 10px 12px 11px;
+      min-height: 106px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      transition: border-color .2s, box-shadow .2s;
+    }
+
+    /* 轮到谁：整张座位卡亮起来，而不是只改一个字的颜色——
+       观战时视线落在牌面与筹码上，边框比文字更容易被扫到。 */
+    .seat.acting {
+      border-color: var(--seat);
+      box-shadow: 0 0 0 1px var(--seat), 0 0 22px -6px var(--seat);
+      background: linear-gradient(180deg, #17212c, #121a23);
+    }
+
+    .seat.acting::after {
+      content: "";
+      position: absolute;
+      inset: -1px;
+      border-radius: 12px;
+      border: 1px solid var(--seat);
+      opacity: .45;
+      animation: pulse 2s infinite;
+      pointer-events: none;
+    }
+
+    .seat.folded,
+    .seat.out {
+      opacity: .42;
+    }
+
+    .seat-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .seat-no {
+      width: 18px;
+      height: 18px;
+      border-radius: 5px;
+      display: grid;
+      place-items: center;
+      font-size: 11px;
+      color: #0a0e13;
+      background: var(--seat);
+      font-weight: 700;
+      flex: none;
+    }
+
+    .seat-name {
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .tag {
+      font-size: 10px;
+      padding: 0 5px;
+      border-radius: 4px;
+      border: 1px solid var(--border-hi);
+      color: var(--muted);
+      flex: none;
+    }
+
+    .tag.dealer {
+      color: #0a0e13;
+      background: #c9d1d9;
+      border-color: #c9d1d9;
+    }
+
+    .tag.out {
+      color: #f0a9a5;
+      border-color: #5a2b2b;
+    }
+
+    .tag.allin {
+      color: #0a0e13;
+      background: var(--amber);
+      border-color: var(--amber);
+    }
+
+    .seat-foot {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: auto;
+    }
+
+    .seat-foot .chips {
+      font-size: 17px;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .seat-foot .bet {
+      font-variant-numeric: tabular-nums;
+    }
+
+    .seat-foot .thinking {
+      margin-left: auto;
+      font-size: 11px;
+      color: var(--seat);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .seat-last {
+      font-size: 11px;
+      color: var(--dim);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* ── 双栏：事件流 + 侧栏 ── */
+    .cols {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 12px;
+      align-items: start;
+    }
+
+    .cols.single {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .feed-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      max-height: 46vh;
+      overflow-y: auto;
+      margin: -2px -4px;
+      padding: 2px 4px;
+    }
+
+    .feed-item {
+      display: grid;
+      grid-template-columns: 9px 88px minmax(0, 1fr);
+      gap: 9px;
+      align-items: baseline;
+      padding: 5px 6px;
+      border-radius: 7px;
+      font-size: 12.5px;
+    }
+
+    .feed-item:hover {
+      background: #ffffff08;
+    }
+
+    .feed-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      background: var(--seat);
+      transform: translateY(-1px);
+    }
+
+    .feed-dot.system {
+      background: var(--border-hi);
+    }
+
+    .feed-who {
+      color: var(--seat);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: 12px;
+    }
+
+    .feed-text {
+      color: var(--text);
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .feed-note {
+      grid-column: 3;
+      color: var(--dim);
+      font-size: 11.5px;
+      font-style: italic;
+      overflow-wrap: anywhere;
+    }
+
+    /* 只有最新一条入场——列表顺序是"最新在上"，
+       所以每次重绘时第一行动就能告诉观众"刚刚发生了什么"。 */
+    .feed-list li:first-child {
+      animation: slideIn .28s ease-out;
+    }
+
+    @keyframes slideIn {
+      from {
         opacity: 0;
-        display: none
+        transform: translateY(-5px);
+      }
+
+      to {
+        opacity: 1;
+        transform: none;
+      }
+    }
+
+    .kv {
+      display: grid;
+      grid-template-columns: minmax(70px, auto) minmax(0, 1fr);
+      gap: 3px 12px;
+      font-size: 12.5px;
+    }
+
+    .kv .k {
+      color: var(--dim);
+      white-space: nowrap;
+    }
+
+    .kv .v {
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+
+    .aside-panel+.aside-panel {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+
+    .sub-label {
+      font-size: 11px;
+      color: var(--dim);
+      margin-top: 8px;
+      letter-spacing: .04em;
+    }
+
+    .showdown {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin: 6px 0 2px;
+    }
+
+    .showdown-row {
+      display: grid;
+      grid-template-columns: minmax(48px, auto) minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .sd-name {
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .sd-hand {
+      color: var(--dim);
+      font-size: 11px;
+      white-space: nowrap;
+      text-align: right;
+    }
+
+    .raw {
+      margin-top: 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--bg-soft);
+    }
+
+    .raw summary {
+      cursor: pointer;
+      padding: 9px 14px;
+      font-size: 11px;
+      letter-spacing: .08em;
+      color: var(--dim);
+      text-transform: uppercase;
+    }
+
+    .raw pre {
+      margin: 0;
+      padding: 0 14px 14px;
+      overflow-x: auto;
+      font-size: 11.5px;
+      line-height: 1.6;
+      color: var(--muted);
+    }
+
+    .raw-note {
+      padding: 0 14px 12px;
+      font-size: 12px;
+      color: var(--dim);
+    }
+
+    /* ── 空态 ── */
+    .blank {
+      height: 100%;
+      min-height: 320px;
+      display: grid;
+      place-content: center;
+      gap: 10px;
+      text-align: center;
+      color: var(--dim);
+    }
+
+    .blank .big {
+      font-size: 16px;
+      color: var(--muted);
+    }
+
+    .blank .problem {
+      font-size: 12px;
+      color: #f0a9a5;
+      max-width: 46ch;
+      margin: 0 auto;
+    }
+
+    .blank code {
+      color: var(--text);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 6px;
+    }
+
+    ::-webkit-scrollbar {
+      width: 9px;
+      height: 9px;
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background: #23303f;
+      border-radius: 9px;
+    }
+
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    @media (max-width:900px) {
+      .shell {
+        grid-template-columns: 1fr;
+        grid-template-rows: auto auto minmax(0, 1fr);
+        grid-template-areas:
+          "top"
+          "rail"
+          "stage";
+      }
+
+      .rail {
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .rail-list {
+        flex-direction: row;
+        overflow-x: auto;
+        padding-bottom: 10px;
+      }
+
+      .game-card {
+        min-width: 210px;
+      }
+
+      .cols {
+        grid-template-columns: 1fr;
+      }
+
+      .stage-meta {
+        margin-left: 0;
+        width: 100%;
       }
     }
   </style>
 </head>
 
 <body>
-  <h1>🎮 agent-game 管理后台</h1>
-  <div class="subtitle">
-    <span id="ws-indicator"><span class="dot dead"></span> 未连接</span>
-  </div>
-  <div class="event-badge" id="event-badge">📡 更新</div>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">◈</div>
+        <div>
+          <div class="brand-title">观战大厅</div>
+          <div class="brand-sub">AGENT-GAME · 只读</div>
+        </div>
+      </div>
+      <div class="topbar-stats">
+        <span><b id="count-live">0</b>局在播</span>
+        <span><b id="count-done">0</b>局已结束</span>
+      </div>
+      <div class="topbar-actions">
+        <button class="toggle on" id="toggle-secrets" type="button" aria-pressed="true"
+          title="牌面与骰面是只有这里能看到的信息；转播或截图时关掉它">上帝视角</button>
+        <button class="toggle on" id="toggle-follow" type="button" aria-pressed="true"
+          title="新开一局时自动切过去">自动跟随</button>
+        <span class="conn" id="conn"><span class="dot dead"></span><span id="conn-text">连接中</span></span>
+      </div>
+    </header>
 
-  <table>
-    <thead>
-      <tr>
-        <th>类型</th>
-        <th>对局 ID</th>
-        <th>状态</th>
-        <th>详情</th>
-        <th>创建时间</th>
-      </tr>
-    </thead>
-    <tbody id="game-list"></tbody>
-  </table>
+    <aside class="rail">
+      <div class="rail-head"><span>对局列表</span><span id="rail-count"></span></div>
+      <div class="rail-list" id="rail-list"></div>
+    </aside>
 
-  <div class="detail-panel" id="detail-panel">
-    <div class="detail-title" id="detail-title"></div>
-    <div id="detail-content"></div>
+    <main class="stage" id="stage"></main>
   </div>
 
   <script>
-    // ── 约定 ──
+    // ── 这个页面是什么 ──
     //
-    // 后端返回的是信封：{ session_id, game_type, display_name, state, created_at }。
-    // `state` 是**引擎自己的** JSON，页面不假设它的键名；认识的字段用好看的
-    // 样式，其余原样列出。新游戏只要给出 `phase`（或 `status`）就能显示得像样。
+    // 一个**只读**观战台：左栏是在播对局，右栏是选中那一局的桌面。
+    // 它不发任何写请求——`/api/v1/games/*/actions` 是 Agent 的入口，
+    // 观战页面不应该抢这个能力（页面被截图、被贴进群里时尤其如此）。
     //
-    // 展示名由服务端下发（`display_name`），页面不硬编码任何游戏名。
-    // 状态只分"进行中 / 已结束"两类——旧版维护了一张 STATUS_ORDER 表，
-    // 新游戏必须回来加一行，那是错误的耦合。
+    // 数据只来自一个接口：`GET /api/v1/admin/games` 已经带回每局的
+    // `state`（引擎的 admin 视图），所以舞台不需要再打 `/games/{id}`。
+    // 少一个接口就少一处"两边取到的不是同一份"的可能。
     //
-    // `created_at` 是**本进程内的毫秒数**（距进程启动），不是 Unix 时间戳。
-    // 页面先反推进程启动时刻，再换算成墙钟时间；列表与详情用同一份换算。
+    // 三条渲染约定：
+    //
+    // 1. **按结构认字段，不按游戏名分支。** `players` 是数组就是多人局，
+    //    里面有对象就是带筹码的座位，是字符串就是只报名的那种；`board` 是
+    //    数组就有公共牌；`hole_cards` / `all_dice` 是秘密牌面。新游戏只要
+    //    用这几类结构，页面零改动就能显示；认不出的字段进最后的"原始状态"。
+    // 2. **秘密字段只有两个取值口**（`secretOf` / `secretCount`）。前者在
+    //    关掉上帝视角时返回 null，后者只给张数。牌面是秘密、张数不是——
+    //    所以遮挡后仍然画得出几张牌背。
+    // 3. **玩家颜色由座位号算出来**（`colorForSeat`），座位卡与事件流用同一
+    //    份颜色，眼睛能把"谁做了什么"连起来。颜色不进任何名字表。
 
     const API = {
       games: '/api/v1/admin/games',
       ws: '/api/v1/admin/ws',
     };
 
-    // 进程启动时刻（Unix 毫秒）。收到第一份列表时反推出来。
+    // ── 凭证 ──
     //
-    // 改前页面把 `created_at` 当 Unix 毫秒直接 `new Date()`，于是 8800 端口上
-    // 所有对局都显示成 `08:xx:xx`——那是"进程跑了多久"，不是时间。
-    let processStartedAt = null;
+    // 观战的地址是要发出去的，所以它**不带 token**：`?game=` / `?mask=1` 进地址栏，
+    // token 只留在内存与 sessionStorage 里。否则"把这张桌子发给你"等于把整个
+    // admin 面（底牌、seed、提示词重载）一起发出去——那与本服务"绝不把 token
+    // 交给没出示它的人"是同一件事。
+    //
+    // 用 sessionStorage 而不是 localStorage：关掉标签页就忘掉，不必留痕。
+    const TOKEN_KEY = 'agent-game.admin-token';
 
-    let activeId = null;
+    function adminToken() {
+      if (window.ADMIN_TOKEN) return window.ADMIN_TOKEN;
+      try {
+        return sessionStorage.getItem(TOKEN_KEY) || '';
+      } catch {
+        // 隐私模式下 sessionStorage 会抛：此时只有本次注入的那份可用
+        return '';
+      }
+    }
+
+    function rememberToken() {
+      if (!window.ADMIN_TOKEN) return;
+      try {
+        sessionStorage.setItem(TOKEN_KEY, window.ADMIN_TOKEN);
+      } catch {
+        // 同上：存不下就只在内存里用，页面照样能跑，只是刷新后要重新带 token
+      }
+    }
+
+    // WebSocket 只推"状态变了"这一个信号，不含内容；断线时退回轮询。
+    const POLL_MS = 3000;
+    const RECONNECT_MS = 4000;
+    const FEED_LIMIT = 60;
+    const BOARD_SLOTS = 5;
+
+    // 页面自己的状态。`observed` 记录的是**本页看到过什么**，不是服务端的
+    // 真相：接口没有"最后动作时刻"，所以"3 秒前有动作"只在本页真的看到
+    // 那次变化之后才成立，之前一律显示"未观察到"。
+    //
+    // `?game=<id>` 用来直接指向某一局：观战的人经常要把"你看这张桌子"发给
+    // 别人，靠点击是发不出去的。带了它就不再自动跟随——那是别人的选择。
+    // `?mask=1` 让链接一打开就是遮挡状态（转播 / 投屏用），否则收链接的人
+    // 看到的是你屏蔽掉的那一屏之外的东西。
+    const params = new URLSearchParams(location.search);
+    const linkedGame = params.get('game');
+
+    const view = {
+      games: [],
+      observed: new Map(),
+      selected: linkedGame || null,
+      follow: !linkedGame,
+      secrets: params.get('mask') !== '1',
+      renderedSig: null,
+      inFlight: false,
+      reloadPending: false,
+    };
 
     // ── 转义 ──
     //
-    // 所有拼进 innerHTML 的外部字符串都过这里。玩家名与叫数留言直接来自
-    // Agent，占位符是 `<img onerror=...>` 时页面会执行脚本；而这个页面是
-    // 唯一能看到 target / all_dice 的地方，注入等于把秘密交给攻击者。
+    // 所有拼进 innerHTML 的外部字符串都过这里。玩家名、叫数留言、引擎的
+    // 日志文案都直接来自 Agent；这个页面是唯一能看到 target / all_dice
+    // 的地方，注入等于把秘密交给攻击者。
     function esc(value) {
       return String(value == null ? '' : value)
         .replace(/&/g, '&amp;')
@@ -305,7 +1219,35 @@
         .replace(/'/g, '&#39;');
     }
 
-    // 进程内偏移量 → 墙钟时间。没有校准过就返回 null（宁可不显示也不显示假时间）。
+    // ── 颜色 ──
+    //
+    // 游戏类型的强调色：对机器键做一次哈希，落在色环上。不用名字表，
+    // 新游戏接进来就有自己的颜色。
+    function hueOf(text) {
+      const value = String(text ?? '');
+      let hash = 7;
+      for (let index = 0; index < value.length; index += 1) {
+        hash = (hash * 31 + value.charCodeAt(index)) % 360;
+      }
+      return hash;
+    }
+
+    function accentOf(game) {
+      return `hsl(${hueOf(game.game_type)} 62% 60%)`;
+    }
+
+    // 座位色：相邻座位必须明显可分辨，所以步长取 53°（与 360 互质），
+    // 起点 197° 避开与强调色撞色最多的红区。
+    function colorForSeat(index) {
+      return `hsl(${(Number(index) * 53 + 197) % 360} 58% 64%)`;
+    }
+
+    // ── 时间 ──
+    //
+    // `created_at` 是**本进程内的毫秒数**（距进程启动），不是 Unix 时间戳。
+    // 锚点（进程启动的墙钟时刻）由服务端在列表信封里下发，见 `calibrateClock`。
+    let processStartedAt = null;
+
     function wallClock(offsetMs) {
       if (offsetMs == null || processStartedAt == null) return null;
       const offset = Number(offsetMs);
@@ -313,316 +1255,136 @@
       return new Date(processStartedAt + offset);
     }
 
-    function formatTime(offsetMs) {
-      if (offsetMs == null) return '—';
-      const d = wallClock(offsetMs);
-      if (d == null || Number.isNaN(d.getTime())) return '—';
-      return d.toLocaleTimeString() + '.' + String(d.getMilliseconds()).padStart(3, '0');
+    function formatClock(offsetMs) {
+      const at = wallClock(offsetMs);
+      if (at == null || Number.isNaN(at.getTime())) return '—';
+      return at.toLocaleTimeString();
     }
 
-    // 相对时间：列表里"多久以前开的"比钟点更好读。超过一天退回日期时间。
-    function formatAgo(offsetMs, now) {
-      const d = wallClock(offsetMs);
-      if (d == null || Number.isNaN(d.getTime())) return '—';
-      const at = now == null ? Date.now() : Number(now);
-      const seconds = Math.round((at - d.getTime()) / 1000);
-      if (seconds < 60) return '刚刚';
-      if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
-      if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时前`;
-      return d.toLocaleString();
+    // 时长：`187s` → `3 分 7 秒`。两段就够了，观战不需要天。
+    function formatSpan(ms) {
+      const total = Math.max(0, Math.round(ms / 1000));
+      if (total < 60) return `${total} 秒`;
+      const minutes = Math.floor(total / 60);
+      if (minutes < 60) return `${minutes} 分 ${total % 60} 秒`;
+      return `${Math.floor(minutes / 60)} 时 ${minutes % 60} 分`;
     }
 
-    // 由最新一行的 `created_at` 反推进程启动时刻：它离"现在"最近，误差最小。
-    function calibrateClock(games, now) {
-      const at = now == null ? Date.now() : Number(now);
-      const offsets = (games ?? [])
-        .map((game) => Number(game.created_at))
-        .filter((offset) => Number.isFinite(offset));
-      if (!offsets.length) return null;
-      processStartedAt = at - Math.max(...offsets);
+    // 进程启动时刻，由服务端在列表信封里下发（`process_started_at`）。
+    //
+    // 页面不走"拿最新一局的 `created_at` 反推"那条路：那等于假设最新那局刚刚
+    // 开局，锚点会随每次刷新往后挪，屏幕上所有开局时间一起漂，最新那局的
+    // "已经过"永远是 0 秒。而且这个页面是用 `include_str!` 编进同一个二进制的，
+    // 不存在"老服务端没有这个字段"的情形，留一条退路只是留一份会漂的时钟。
+    function calibrateClock(anchorMs) {
+      if (anchorMs == null) return processStartedAt;
+      const anchor = Number(anchorMs);
+      if (!Number.isFinite(anchor)) return processStartedAt;
+      processStartedAt = anchor;
       return processStartedAt;
     }
 
-    // ── 请求 ──
-    async function adminFetch(url) {
-      const opts = {};
-      if (window.ADMIN_TOKEN) opts.headers = { 'X-Admin-Token': window.ADMIN_TOKEN };
-      const resp = await fetch(url, opts);
-      if (resp.status === 403) throw new Error('403：token 缺失或不匹配');
-      if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
-      return resp.json();
-    }
-
-    // ── 状态归类 ──
+    // ── 结构识别 ──
     //
     // 引擎的终态名由引擎自己声明，页面拿不到那张表，所以只看两个可观测特征：
-    // 阶段名（finished/won/lost 是内置引擎用的）与 `ended_at*` 是否存在。
-    // 新引擎用 `draw` 之类的终态时，只要写 `ended_at_ms` 就会被认出来。
-    function isFinished(state) {
+    // 阶段名（`finished` / `won` / `lost` 是内置引擎用的）与 `ended_at*`
+    // 是否存在。新引擎用 `draw` 之类的终态时，只要写 `ended_at_ms` 就会被认出来。
+    function phaseOf(state) {
       const phase = state.phase ?? state.status;
+      return phase == null ? null : String(phase);
+    }
+
+    function isFinished(state) {
+      const phase = phaseOf(state);
       return phase === 'finished' || phase === 'won' || phase === 'lost' ||
         state.ended_at != null || state.ended_at_ms != null;
     }
 
-    // ── 列表 ──
-    async function refresh() {
-      const tbody = document.getElementById('game-list');
-      let body;
-      try {
-        body = await adminFetch(API.games);
-      } catch (error) {
-        tbody.innerHTML = `<tr><td colspan="5" class="error">${esc(error.message)}</td></tr>`;
-        return;
-      }
-
-      const games = body.games ?? [];
-      if (!games.length) {
-        tbody.innerHTML = '<tr><td colspan="5" class="empty">暂无对局 — 让 Agent 开始游戏吧</td></tr>';
-        return;
-      }
-      calibrateClock(games);
-
-      // 进行中的排前面；同组内按创建时间倒序。不引入状态名优先级表。
-      games.sort((a, b) => {
-        const finishedA = isFinished(a.state ?? {}) ? 1 : 0;
-        const finishedB = isFinished(b.state ?? {}) ? 1 : 0;
-        return finishedA - finishedB || Number(b.created_at ?? 0) - Number(a.created_at ?? 0);
-      });
-
-      const now = Date.now();
-      tbody.innerHTML = games.map((game) => {
-        const state = game.state ?? {};
-        const phase = state.phase ?? state.status ?? '?';
-        const finished = isFinished(state);
-        const sid = String(game.session_id ?? '');
-        const type = esc(game.display_name ?? game.game_type ?? '?');
-        const created = formatAgo(game.created_at, now);
-
-        return `<tr data-id="${esc(sid)}" style="cursor:pointer">
-      <td><span class="game-type">${type}</span></td>
-      <td><code>${esc(sid)}</code></td>
-      <td><span class="status ${finished ? 'done' : 'live'}">${esc(phase)}</span></td>
-      <td>${renderRowDetail(state)}</td>
-      <td class="time-cell" title="${esc(formatTime(game.created_at))}">${esc(created)}</td>
-    </tr>`;
-      }).join('');
-
-      // 事件委托：不把 session id 拼进 onclick 属性（那又是一处注入面）
-      for (const row of tbody.querySelectorAll('tr[data-id]')) {
-        row.addEventListener('click', () => showDetail(row.dataset.id));
-      }
+    // 秘密字段**唯一**的读取口（含开关）。关掉上帝视角就当作没有。
+    function secretOf(state, key, index) {
+      if (!view.secrets) return null;
+      const raw = state[key];
+      if (raw == null) return null;
+      if (index == null) return raw;
+      return Array.isArray(raw) ? (raw[index] ?? null) : null;
     }
 
-    // 一行对局"最有信息量的那点东西"。
-    //
-    // 只凭**状态字段的结构**判断，不认游戏名：
-    // - 有 `players`：这是多人的，显示对阵 + 当前叫数；
-    // - 没有：显示这个游戏自己的进度字段（有 `guesses`/`guess_count` 就是
-    //   "第 N/M 次"，有 `current_turn` 就显示轮到谁），都没有再退回通用摘要。
-    //
-    // 旧版写死成 `${players} | 叫: ${call}`，于是单人局的这一列永远是
-    // `| 叫: —`——不是取值坏了，是**列的语义对单人游戏不适用**。
-    function renderRowDetail(state) {
-      const players = Array.isArray(state.players) && state.players.length
-        ? state.players.join(' vs ')
-        : '';
-      if (players) {
-        // 结束的对局没有 `current_call`（已被开盅/超时清零），上一手才是读者想看的。
-        // 只写"叫: —"等于把结果藏起来——这正是"已结束那行看起来空"的原因。
-        const live = state.current_call;
-        if (live) {
-          return `${esc(players)} | 叫: ${esc(live.quantity)}×${esc(live.face)}`;
+    // 秘密字段的**张数**读取口。数量是桌面公开信息（每人几张牌、牌堆还剩
+    // 多少张），牌面不是——所以遮挡后仍然画得出几张牌背。
+    function secretCount(state, key, index) {
+      const raw = state[key];
+      if (!Array.isArray(raw)) return 0;
+      if (index == null) return raw.length;
+      return Array.isArray(raw[index]) ? raw[index].length : 0;
+    }
+
+    // 座位归一化。三种形状收敛成一种：
+    // - `players` 是对象数组（带 stack / folded / all_in）：直接用它的字段；
+    // - `players` 是字符串数组：名字在这里，存活与骰子在并行的 `alive` /
+    //   `all_dice` 里；
+    // - 没有 `players`：单人局，没有座位可画。
+    function seatsOf(state) {
+      const players = Array.isArray(state.players) ? state.players : [];
+      const alive = Array.isArray(state.alive) ? state.alive : [];
+      return players.map((player, index) => {
+        const seat = {
+          index,
+          name: `座位 ${index}`,
+          folded: false,
+          allIn: false,
+          out: alive[index] === false,
+          stack: null,
+          bet: null,
+          last: null,
+          cards: secretOf(state, 'hole_cards', index),
+          dice: secretOf(state, 'all_dice', index),
+          cardCount: secretCount(state, 'hole_cards', index),
+          diceCount: secretCount(state, 'all_dice', index),
+        };
+        if (player != null && typeof player === 'object') {
+          seat.name = player.name ?? seat.name;
+          seat.out = player.out === true || seat.out;
+          seat.folded = player.folded === true;
+          seat.allIn = player.all_in === true;
+          seat.stack = player.stack ?? null;
+          seat.bet = player.street_bet ?? null;
+          seat.last = player.last_action ?? null;
+        } else if (player != null) {
+          seat.name = String(player);
         }
-        const last = Array.isArray(state.call_history) && state.call_history.length
-          ? state.call_history[state.call_history.length - 1]
-          : null;
-        const winner = state.winner_name
-          ?? (state.winner != null && state.players[state.winner] != null
-            ? state.players[state.winner]
-            : null);
-        const outcome = winner != null ? `胜者 ${winner}` : isFinished(state) ? '已结束' : '叫: —';
-        const lastText = last ? describeHistoryEvent(last) : '';
-        return `${esc(players)} | ${esc(outcome)}${lastText ? ` | 末手: ${esc(lastText)}` : ''}`;
-      }
-
-      // 单人局：进度优先（猜了几次 / 还剩几次），其次"轮到谁"。
-      let attempts = null;
-      if (Array.isArray(state.guesses)) {
-        attempts = state.guesses.length;
-      } else if (typeof state.guess_count === 'number') {
-        attempts = state.guess_count;
-      }
-      if (attempts != null) {
-        const max = typeof state.max_attempts === 'number' ? `/${state.max_attempts}` : '';
-        const last = Array.isArray(state.guesses) && state.guesses.length
-          ? state.guesses[state.guesses.length - 1]
-          : null;
-        const tail = last && last.number != null
-          ? ` | 最近: ${esc(last.number)} ${esc(hintOf(last.result))}`
-          : '';
-        return `第 ${esc(attempts)}${esc(max)} 次${tail}`;
-      }
-      if (state.current_turn != null) {
-        return `轮到 ${esc(state.current_turn)}`;
-      }
-      return '—';
+        return seat;
+      });
     }
 
-    // 猜数结果 → 人话。未知结果原样回显（新游戏可以自己发明结果名）。
-    function hintOf(result) {
-      if (result === 'too_low') return '太低';
-      if (result === 'too_high') return '太高';
-      if (result === 'correct') return '猜中';
-      return result == null ? '' : String(result);
-    }
-
-    // ── 详情 ──
-    async function showDetail(sessionId) {
-      activeId = sessionId;
-      const panel = document.getElementById('detail-panel');
-      const title = document.getElementById('detail-title');
-      const content = document.getElementById('detail-content');
-      panel.classList.add('active');
-
-      let game;
-      try {
-        game = await adminFetch(`${API.games}/${encodeURIComponent(sessionId)}`);
-      } catch (error) {
-        title.textContent = '读取失败';
-        content.innerHTML = `<div class="error">${esc(error.message)}</div>`;
-        return;
-      }
-
-      const state = game.state ?? {};
-      title.textContent = `${game.display_name ?? game.game_type ?? '?'} — ${sessionId}`;
-      content.innerHTML = renderState(state);
-    }
-
-    // 渲染引擎状态。认识的字段用好看的样式，其余原样列出——
-    // 这样新游戏不需要改这个页面就能看到自己的状态。
-    //
-    // 收掉了三类"途中的效果"：恒空字段（`loser: null`、`last_message: ""`）、
-    // 与上面重复的摘要项（winner / loser 已经单独渲染）、以及没有独立含义的
-    // 计数（`guess_count` 由猜测历史本身表达）。
-    function renderState(state) {
-      const handled = new Set(['phase', 'status', 'players', 'alive', 'all_dice',
-        'current_call', 'call_history', 'guesses', 'guess_count',
-        'winner', 'winner_name', 'loser', 'last_message',
-        'ended_at', 'ended_at_ms', 'created_at']);
-      const parts = [];
-
-      // 对阵 + 轮到谁 + 胜负：一行摘要，替代原来那串 `key=value`
-      const headline = [];
-      if (Array.isArray(state.players) && state.players.length) {
-        headline.push(state.players.map((name, index) => {
-          const alive = Array.isArray(state.alive) ? state.alive[index] : true;
-          return alive ? String(name) : `${name}（已出局）`;
-        }).join(' vs '));
-      }
-      // 单一事实来源：阶段名放在摘要里，否则空状态就只剩"暂无数据"。
-      const phase = state.phase ?? state.status;
-      if (phase != null) headline.push(String(phase));
-      if (state.current_turn != null && !isFinished(state)) {
-        headline.push(`轮到 ${state.current_turn}`);
-      }
-      const winnerName = state.winner_name
-        ?? (state.winner != null && Array.isArray(state.players) ? state.players[state.winner] : null);
-      if (winnerName != null) headline.push(`胜者 ${winnerName}`);
-      // 单人局没有对阵，用"本次 / 本局"这种不指名游戏的标签，省下一行空 `—`。
-      const headlineKey = Array.isArray(state.players) && state.players.length ? '对局' : '状态';
-      if (headline.length) {
-        parts.push(`<div class="row"><span class="key">${headlineKey}</span>
-      <span>${esc(headline.join('  ·  '))}</span></div>`);
-      }
-
-      // 骰子：每个玩家一列
-      if (Array.isArray(state.all_dice) && Array.isArray(state.players)) {
-        const seats = state.all_dice.map((dice, index) => {
-          const name = state.players[index] ?? `#${index}`;
-          const alive = Array.isArray(state.alive) ? state.alive[index] : true;
-          const faces = (dice ?? []).map((face) => '⚀⚁⚂⚃⚄⚅'[Number(face) - 1] ?? '?').join(' ');
-          return `<div class="seat"><div class="name">${esc(name)}${alive ? '' : '（已出局）'}</div>
-        <div class="faces">${esc(faces) || '—'}</div></div>`;
-        });
-        parts.push(`<div class="dice">${seats.join('')}</div>`);
-      }
-
-      // 当前叫数：改前它在 `handled` 里却没有渲染分支，于是详情里**看不到**
-      // 当前叫数——只有历史里能推断出来。
-      if (state.current_call && typeof state.current_call === 'object') {
-        parts.push(`<div class="row"><span class="key">当前叫数</span>
-      <span>${esc(describeCall(state.current_call))}</span></div>`);
-      } else if ('current_call' in state) {
-        parts.push(`<div class="row"><span class="key">当前叫数</span><span>—</span></div>`);
-      }
-
-      // 叫数历史（含开盅、回合超时）
-      if (Array.isArray(state.call_history) && state.call_history.length) {
-        parts.push(`<div class="row"><span class="key">叫数历史</span><span></span></div>`);
-        parts.push(state.call_history.map((call) => {
-          const who = call.player_name ?? call.player ?? '?';
-          const message = call.message ? `<span class="msg">"${esc(call.message)}"</span>` : '';
-          return `<div class="row"><span class="key">${esc(who)}</span>
-        <span>${esc(describeHistoryEvent(call))}</span>${message}</div>`;
-        }).join(''));
-      }
-
-      // 猜测历史（单人游戏常见）
-      if (Array.isArray(state.guesses) && state.guesses.length) {
-        const max = typeof state.max_attempts === 'number' ? `/${state.max_attempts}` : '';
-        parts.push(`<div class="row"><span class="key">猜测历史（${state.guesses.length}${max}）</span>
-      <span>${state.guesses.map((guess) => {
-          const number = esc(guess.number);
-          const hint = esc(hintOf(guess.result));
-          return hint ? `${number} ${hint}` : number;
-        }).join('，')}</span></div>`);
-      }
-
-      // 其余字段原样列出
-      for (const [key, value] of Object.entries(state)) {
-        if (handled.has(key)) continue;
-        parts.push(`<div class="row"><span class="key">${esc(key)}</span>
-      <span>${esc(JSON.stringify(value))}</span></div>`);
-      }
-
-      // 空状态也渲染一行"对局 —"：至少让运维看到面板是活的，而不是一片空白。
-      if (!parts.length) {
-        parts.push(`<div class="row"><span class="key">对局</span><span>—</span></div>`);
-      }
-
-      return parts.join('') || '<div class="empty">暂无数据</div>';
-
-    }
-
-    // 一条历史记录的文字。
-    //
-    // 三种事件靠**结构化字段**区分，不靠 message 的文案：
-    // - 叫数：`actual` 为空，`quantity/face` 就是叫的那一手；
-    // - 开盅：`actual` 有值，`quantity/face` 是**被开的那一手**（core 现在会带上）；
-    // - 回合超时：`quantity/face` 是被作废的那一手，没有 `actual`，message 写明超时。
-    //
-    // 改前 core 把开盅序列化成 `quantity: 0, face: 0`，页面只能靠 message
-    // 以「开！」开头去猜——那一行因此永远显示成 `—`。
-    function isChallengeEvent(call) {
-      if (call.actual != null && Number.isFinite(Number(call.actual))) return true;
-      return typeof call.message === 'string' && call.message.startsWith('开！');
-    }
-
-    function isTimeoutEvent(call) {
-      return typeof call.message === 'string' && call.message.includes('超时');
-    }
-
-    // 这一手叫了多少 —— 开盅时显示被开的那一手。
-    //
-    // 返回**纯文本**（不转义）：调用方拼进 innerHTML 时统一过 `esc()`。
+    // 这一手叫了多少 —— 开盅时显示被开的那一手。返回**纯文本**。
     function bidText(call) {
       const quantity = Number(call.quantity);
       const face = Number(call.face);
       if (!(quantity > 0) || !(face > 0)) return null;
-      return `${quantity}×${face}`;
+      return `${quantity} 个 ${face}`;
     }
 
-    // 同样返回纯文本。
+    // 事件类型由引擎在 `kind` 里明说：`bid` / `challenge` / `timeout`。
+    //
+    // 为什么不按文案认：`message` 里混着**玩家自己写的** bluff 留言。按文案认
+    // 类型等于让 Agent 决定自己显示成"叫数"还是"开盅"——写一句"开！"开头的
+    // 留言就能在观战页上凭空变出一个开盅，而真正的留言被吞掉。
+    //
+    // 没有 `kind` 的实现退回结构化特征：先看 `actual`（开盅记录带实际个数），
+    // 再看"有没有叫数"——开盅记录携带的是**被开的那一手**，所以这个顺序不能反；
+    // 文案只在最后兜底。
+    function isChallengeEvent(call) {
+      if (call.kind != null) return call.kind === 'challenge';
+      if (call.actual != null && Number.isFinite(Number(call.actual))) return true;
+      const hasBid = Number(call.quantity) > 0 && Number(call.face) > 0;
+      return !hasBid && typeof call.message === 'string' && call.message.startsWith('开！');
+    }
+
+    function isTimeoutEvent(call) {
+      if (call.kind != null) return call.kind === 'timeout';
+      return typeof call.message === 'string' && call.message.includes('回合超时');
+    }
+
     function describeHistoryEvent(call) {
       const bid = bidText(call);
       if (isChallengeEvent(call)) {
@@ -630,8 +1392,7 @@
         const verdict = call.actual == null || !(Number(call.quantity) > 0)
           ? ''
           : Number(call.actual) >= Number(call.quantity) ? '成立' : '不成立';
-        const parts = [bid ? `叫 ${bid}` : '', actual, verdict].filter(Boolean);
-        return `开盅（${parts.join('，')}）`;
+        return `开盅（${[bid ? `叫 ${bid}` : '', actual, verdict].filter(Boolean).join('，')}）`;
       }
       if (isTimeoutEvent(call)) {
         return bid ? `超时判负（作废 ${bid}）` : '超时判负';
@@ -639,56 +1400,912 @@
       return bid ?? '—';
     }
 
-    // 当前叫数 → **纯文本**，由调用方统一转义。
-    //
-    // `who` 与 `message` 都直接来自 Agent（玩家名、bluff 留言），这个页面是唯一
-    // 能看到 target / all_dice 的地方，注入等于把秘密交给攻击者。`admin.rs` 里的
-    // `the_dashboard_escapes_before_inner_html` 盯着调用点那一层。
-    function describeCall(call) {
-      const who = call.player_name ?? (call.player != null ? `#${call.player}` : '?');
-      const what = bidText(call) ?? describeHistoryEvent(call);
-      const message = call.message ? ` "${call.message}"` : '';
-      return `${who} 叫 ${what}${message}`;
+    // 猜数结果 → 人话。未知结果原样回显（新游戏可以自己发明结果名）。
+    function hintOf(result) {
+      if (result === 'too_low') return '太低 ↑';
+      if (result === 'too_high') return '太高 ↓';
+      if (result === 'correct') return '猜中';
+      return result == null ? '' : String(result);
     }
 
-    // ── WebSocket ──
+    // 事件流：三种已知的记录数组收敛成 `{who, text, note, seat}`。
+    //
+    // 认的是**数组的形态**而不是游戏名：带 `label` 的是行动日志，带
+    // `quantity/face` 的是叫数记录，带 `number/result` 的是猜测记录。
+    // 都没有就返回 null——那时只画指标与原始状态，不编一段假历史。
+    function feedOf(state) {
+      if (Array.isArray(state.action_log)) {
+        return {
+          note: '行动记录',
+          items: state.action_log.map((entry) => ({
+            seat: entry.seat ?? null,
+            who: entry.seat != null ? null : '系统',
+            text: entry.label ?? entry.type ?? '—',
+            note: '',
+          })),
+        };
+      }
+      if (Array.isArray(state.call_history)) {
+        return {
+          note: '叫数记录',
+          items: state.call_history.map((call) => ({
+            seat: call.player ?? null,
+            who: call.player_name ?? null,
+            text: describeHistoryEvent(call),
+            // 只有**叫数**那一手的 message 是玩家自己的话（bluff 留言），值得照登。
+            // 开盅与超时的 message 是引擎的叙述，`text` 已经说完了同一件事，
+            // 再挂一行只是把同一句话说两遍。
+            note: !isChallengeEvent(call) && !isTimeoutEvent(call) && call.message
+              ? String(call.message)
+              : '',
+          })),
+        };
+      }
+      if (Array.isArray(state.guesses)) {
+        return {
+          note: '猜测记录',
+          items: state.guesses.map((guess) => ({
+            seat: null,
+            who: '猜',
+            text: `${guess.number} → ${hintOf(guess.result)}`,
+            note: '',
+          })),
+        };
+      }
+      return null;
+    }
+
+    // 指标条：认识的键给大字号，认不出的留在原始状态里。
+    function metricsOf(state) {
+      const out = [];
+      const add = (label, value, suffix) => {
+        if (value == null || value === '') return;
+        out.push({ label, value: String(value), suffix: suffix ?? '' });
+      };
+      if (state.hand_no != null) add('手数', state.hand_no);
+      if (state.hands_played != null) add('已打完', state.hands_played);
+      if (state.pot != null) add('底池', state.pot);
+      if (Number(state.current_bet) > 0) add('当前注', state.current_bet);
+      if (Number(state.min_raise_to) > 0) add('最小加注到', state.min_raise_to);
+      if (state.dice_per_player != null) add('每人骰子', state.dice_per_player, '颗');
+      if (state.max_attempts != null) add('已猜', `${state.guess_count ?? 0}/${state.max_attempts}`);
+      if (state.min != null && state.max != null) add('范围', `${state.min}–${state.max}`);
+      const target = secretOf(state, 'target');
+      if (target != null) add('目标', target);
+      return out;
+    }
+
+    // ── 请求 ──
+    async function adminFetch(url) {
+      const opts = {};
+      const presented = adminToken();
+      if (presented) opts.headers = { 'X-Admin-Token': presented };
+      const resp = await fetch(url, opts);
+      if (resp.status === 403) throw new Error('403：token 缺失或不匹配（页面需要 /admin?token=… 打开）');
+      if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
+      return resp.json();
+    }
+
+    function signOf(game) {
+      return JSON.stringify(game.state ?? null);
+    }
+
+    // ── 渲染：左栏 ──
+    function railSummary(game) {
+      const state = game.state ?? {};
+      const seats = seatsOf(state);
+      const phase = phaseOf(state);
+      const parts = [];
+      if (seats.length) {
+        const alive = seats.filter((seat) => !seat.out).length;
+        parts.push(`${seats.length} 座 · ${alive} 人`);
+        // `Number(null)` 是 0：不判空的话，德州 waiting / showdown 的"轮到 座位 0"
+        // 会出现在左栏，而舞台那边一个座位都没点亮。
+        const turnIndex = state.current_turn == null ? null : Number(state.current_turn);
+        const turn = turnIndex == null ? null : seats.find((seat) => seat.index === turnIndex);
+        if (turn && !isFinished(state)) parts.push(`轮到 ${turn.name}`);
+      } else if (Array.isArray(state.guesses) || state.guess_count != null) {
+        // 单人局没有座位可数，进度才是"这一局走到哪"的那一眼。
+        const done = Array.isArray(state.guesses) ? state.guesses.length : state.guess_count;
+        const max = state.max_attempts != null ? `/${state.max_attempts}` : '';
+        parts.push(`第 ${done}${max} 次`);
+      }
+      if (Number(state.pot) > 0) parts.push(`底池 ${state.pot}`);
+      const call = state.current_call;
+      if (call && typeof call === 'object') {
+        const who = call.player_name ?? (call.player != null ? `座位 ${Number(call.player)}` : '');
+        const what = bidText(call);
+        if (what) parts.push(who ? `${who} 叫 ${what}` : `叫 ${what}`);
+      }
+      if (!parts.length) parts.push(phase ?? '—');
+      return parts.join(' · ');
+    }
+
+    function railItem(game, current) {
+      const state = game.state ?? {};
+      const sid = String(game.session_id ?? '');
+      const phase = phaseOf(state) ?? '?';
+      const done = isFinished(state);
+      const observed = view.observed.get(sid) ?? {};
+      const accent = accentOf(game);
+
+      let stamp = '未观察到动作';
+      if (observed.changedAt != null) {
+        stamp = `<span class="hot">●</span><span data-ago="${observed.changedAt}">刚刚</span>有动作`;
+      } else if (observed.firstSeen != null) {
+        stamp = '本页载入后暂无动作';
+      }
+
+      return `<div class="game-card${sid === current ? ' active' : ''}${done ? ' done' : ''}"
+      data-id="${esc(sid)}" style="--accent:${esc(accent)}" role="button" tabindex="0">
+      <div class="row1">
+        <span class="name">${esc(game.display_name ?? game.game_type ?? '?')}</span>
+        <span class="phase${done ? '' : ' live'}">${esc(phase)}</span>
+      </div>
+      <div class="summary">${esc(railSummary(game))}</div>
+      <div class="stamp">${stamp}</div>
+    </div>`;
+    }
+
+    function renderRail() {
+      const list = document.getElementById('rail-list');
+      if (!view.games.length) {
+        list.innerHTML = `<div class="rail-empty">还没有对局<br>让 Agent 连上来开一局</div>`;
+        return;
+      }
+      list.innerHTML = view.games.map((game) => railItem(game, view.selected)).join('');
+      for (const item of list.querySelectorAll('[data-id]')) {
+        const activate = () => {
+          view.selected = item.dataset.id;
+          view.follow = false;
+          rememberSelection(item.dataset.id);
+          syncToggles();
+          renderRail();
+          renderStage(true);
+        };
+        item.addEventListener('click', activate);
+        item.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            activate();
+          }
+        });
+      }
+    }
+
+    // ── 渲染：舞台 ──
+    function selectedGame() {
+      if (view.selected == null) return null;
+      return view.games.find((game) => String(game.session_id ?? '') === view.selected) ?? null;
+    }
+
+    // 把选中的局写回地址栏（`replaceState`，不产生历史记录）：
+    // 屏幕上的地址就是"这一桌"的链接，可以直接发给别人。遮挡状态也是链接的
+    // 一部分——否则你屏蔽了牌面截图发出去，别人点开链接看到的却是全开的。
+    // 地址栏里的 token 立刻抹掉，不等"第一次成功取数"。
+    //
+    // 早期版本只在 `rememberSelection` 里删 token，而那条路径要求列表先拉成功；
+    // 403 / 断网时错误页就一直挂着一个可用的 admin 凭证在地址栏里，投屏即泄露。
+    function forgetTokenInUrl() {
+      const query = new URLSearchParams(location.search);
+      if (!query.has('token')) return;
+      query.delete('token');
+      const search = query.toString();
+      history.replaceState(null, '', search ? `${location.pathname}?${search}` : location.pathname);
+    }
+
+    function rememberSelection(sid) {
+      const query = new URLSearchParams(location.search);
+      // 凭证不进可分享的链接：这条 URL 会被人贴进群里
+      query.delete('token');
+      if (view.follow) {
+        // 跟随态**不写** `game=`：写了之后重新打开会把它当成"你选的那一桌"，
+        // 自动跟随从此再也回不来。想看某一桌就点它一下，那才是"钉住"。
+        query.delete('game');
+      } else if (sid != null) {
+        query.set('game', sid);
+      }
+      if (view.secrets) {
+        query.delete('mask');
+      } else {
+        query.set('mask', '1');
+      }
+      const search = query.toString();
+      const next = search ? `${location.pathname}?${search}` : location.pathname;
+      if (next !== `${location.pathname}${location.search}`) {
+        history.replaceState(null, '', next);
+      }
+    }
+
+    function stageHead(game) {
+      const state = game.state ?? {};
+      const sid = String(game.session_id ?? '');
+      const phase = phaseOf(state) ?? '?';
+      const done = isFinished(state);
+      const created = Number(game.created_at);
+      const startedAt = wallClock(created);
+      const meta = [];
+      if (startedAt != null) meta.push(`开局 ${formatClock(created)}`);
+      if (startedAt != null && Number.isFinite(created)) {
+        // 交给 `tick()` 更新：一局长考时页面没有新帧可画，但"已经过"仍在走。
+        meta.push(`<span data-elapsed="${startedAt.getTime()}">已经过 ${formatSpan(Date.now() - startedAt.getTime())}</span>`);
+      }
+      const observed = view.observed.get(sid) ?? {};
+      if (observed.changedAt != null) {
+        meta.push(`<span data-ago="${observed.changedAt}">刚刚</span>有动作`);
+      }
+
+      return `<div class="stage-head">
+      <span class="badge" style="--accent:${esc(accentOf(game))}">${esc(game.display_name ?? game.game_type ?? '?')}</span>
+      <span class="title">${esc(sid)}</span>
+      <span class="pill${done ? ' done' : ' live'}">${esc(phase)}</span>
+      <div class="stage-meta">${meta.map((item) => `<span>${item}</span>`).join('')}</div>
+    </div>`;
+    }
+
+    // ── 牌面与骰面 ──
+    //
+    // 两件事长得很像，原因不同：
+    //
+    // - **牌**是 Unicode 扑克牌字符（U+1F0A1..U+1F0DE），这些码位在多数 Windows
+    //   字体里没有字形，直接输出就是一排方框（"牌桌上全是豆腐块"的来源）。
+    //   所以解析出点数与花色，用文字 + CSS 自己画一张牌。
+    // - **骰子**是 1–6 的整数。画成点数（而不是数字）纯粹因为它更快读：
+    //   一眼数个几颗，不用把"6"在脑子里翻成骰面。
+    const SUIT_GLYPHS = ['♠', '♥', '♦', '♣'];
+
+    // 牌面 → `{rank, suit, red}`。认不出就返回 null，由调用方原样显示。
+    // 区段内每 16 个码位一组花色，组内偏移与引擎的解析规则一致
+    // （1=A、2..10=2..10、11=J、12=Knight（引擎没有这张）、13=Q、14=K）。
+    function cardParts(text) {
+      const raw = String(text ?? '').trim();
+      const point = raw.codePointAt(0);
+      if (point != null && point >= 0x1F0A1 && point <= 0x1F0DE) {
+        const slot = Math.floor((point - 0x1F0A1) / 16);
+        // 每组从"这张组的 A 的码位减一"算起，A 的偏移才是 1。
+        const offset = point - (0x1F0A0 + slot * 16);
+        const rank = offset === 1 ? 'A'
+          : offset >= 2 && offset <= 10 ? String(offset)
+            : offset === 11 ? 'J'
+              : offset === 13 ? 'Q'
+                : offset === 14 ? 'K'
+                  : null;
+        if (rank == null) return null;
+        return { rank, suit: SUIT_GLYPHS[slot], red: slot === 1 || slot === 2 };
+      }
+      // ASCII 兜底（"As" / "10h"）：引擎也接受这种写法，页面跟上。
+      const match = /^(10|[2-9TJQKA])([SHDC])$/i.exec(raw);
+      if (!match) return null;
+      const index = 'SHDC'.indexOf(match[2].toUpperCase());
+      const label = match[1].toUpperCase();
+      return { rank: label === 'T' ? '10' : label, suit: SUIT_GLYPHS[index], red: index === 1 || index === 2 };
+    }
+
+    function cardChip(card, variant) {
+      const parts = cardParts(card);
+      if (!parts) {
+        return `<span class="card plain${variant ? ` ${variant}` : ''}" title="${esc(card)}">${esc(card)}</span>`;
+      }
+      // 提示文字用"点数 + 花色"而不是原始字符：那个码位本身就是显示不出来的，
+      // 放进 title 只是把方框挪到 tooltip 里。
+      const title = esc(`${parts.rank}${parts.suit}`);
+      const classes = `card${parts.red ? ' red' : ''}${variant ? ` ${variant}` : ''}`;
+      return `<span class="${classes}" title="${title}"><span class="rank">${esc(parts.rank)}</span>
+        <span class="suit">${esc(parts.suit)}</span></span>`;
+    }
+
+    // 一段文本里出现的牌面字符换成画出来的牌。引擎的日志文案自己就带着牌
+    // （"翻牌: <三张牌>"），只 esc 出去仍是一排方框。
+    function richText(text) {
+      const value = String(text == null ? '' : text);
+      let out = '';
+      let buffer = '';
+      for (const char of value) {
+        const point = char.codePointAt(0);
+        if (point >= 0x1F0A1 && point <= 0x1F0DE) {
+          out += esc(buffer);
+          buffer = '';
+          out += cardChip(char, 'mini');
+        } else {
+          buffer += char;
+        }
+      }
+      return out + esc(buffer);
+    }
+
+    // 骰子点数在九宫格里的位置（左上角起，行优先）。
+    const PIPS = {
+      1: [4],
+      2: [0, 8],
+      3: [0, 4, 8],
+      4: [0, 2, 6, 8],
+      5: [0, 2, 4, 6, 8],
+      6: [0, 2, 3, 5, 6, 8],
+    };
+
+    function diceChip(face) {
+      const value = Number(face);
+      const pips = PIPS[value];
+      if (!pips) return `<span class="die plain">${esc(face)}</span>`;
+      const dots = Array.from(
+        { length: 9 },
+        (_, index) => `<i class="${pips.includes(index) ? 'on' : ''}"></i>`,
+      ).join('');
+      return `<span class="die" title="${esc(value)} 点">${dots}</span>`;
+    }
+
+    function seatFace(seat) {
+      if (Array.isArray(seat.cards) && seat.cards.length) {
+        return `<div class="cards">${seat.cards.map((card) => cardChip(card)).join('')}</div>`;
+      }
+      if (Array.isArray(seat.dice) && seat.dice.length) {
+        return `<div class="cards">${seat.dice.map((face) => diceChip(face)).join('')}</div>`;
+      }
+      // 遮挡：张数是公开信息，牌面不是。画几张牌背，观众仍看得出"手里还有货"。
+      const hidden = seat.cardCount || seat.diceCount;
+      if (hidden) {
+        const backs = Array.from({ length: hidden }, () => '<span class="card back"></span>').join('');
+        return `<div class="cards">${backs}</div>`;
+      }
+      return '';
+    }
+
+    function renderSeats(game, state) {
+      const seats = seatsOf(state);
+      if (!seats.length) return '';
+      const turn = state.current_turn == null ? null : Number(state.current_turn);
+      const dealer = state.dealer == null ? null : Number(state.dealer);
+      // 轮到别人已经多久：只有本页**看到过**这次轮转才有起始时刻。
+      // 载入时就在思考的那一手不编一个数字出来——那会是错的。
+      const observed = view.observed.get(String(game.session_id ?? '')) ?? {};
+
+      const cards = seats.map((seat) => {
+        const classes = ['seat'];
+        if (seat.index === turn && !isFinished(state)) classes.push('acting');
+        if (seat.out) classes.push('out');
+        if (seat.folded) classes.push('folded');
+
+        const tags = [];
+        if (seat.index === dealer) tags.push('<span class="tag dealer">庄</span>');
+        if (seat.allIn) tags.push('<span class="tag allin">全下</span>');
+        if (seat.folded) tags.push('<span class="tag">弃牌</span>');
+        else if (seat.out) tags.push('<span class="tag out">出局</span>');
+
+        const foot = [];
+        if (seat.stack != null) foot.push(`<span class="chips">${esc(seat.stack)}</span>`);
+        if (Number(seat.bet) > 0) foot.push(`<span class="bet">注 ${esc(seat.bet)}</span>`);
+        if (seat.index === turn && !isFinished(state)) {
+          foot.push(observed.turnAt != null
+            ? `<span class="thinking" data-since="${observed.turnAt}">行动中</span>`
+            : '<span class="thinking">行动中</span>');
+        }
+
+        // 编号用**引擎的那套**（0 起）：事件流里的文案就是"座位 0 加注到 8"，
+        // 页面自己从 1 数会让同一屏出现两套编号，观战时对不上。
+        return `<div class="${classes.join(' ')}" style="--seat:${esc(colorForSeat(seat.index))}">
+        <div class="seat-head"><span class="seat-no">${seat.index}</span>
+          <span class="seat-name">${esc(seat.name)}</span>${tags.join('')}</div>
+        ${seatFace(seat)}
+        <div class="seat-foot">${foot.join('')}</div>
+        ${seat.last ? `<div class="seat-last">${esc(seat.last)}</div>` : ''}
+      </div>`;
+      });
+
+      return `<div class="seats">${cards.join('')}</div>`;
+    }
+
+    function renderBoard(state) {
+      // 桌面中心只放"这一桌摆着的东西"：公共牌、底池。
+      // 叫数是另一个东西——它是**一个人的动作**，所以单独一条横幅，
+      // 不塞进同一个容器里跟着公共牌排版。
+      const center = [];
+
+      if (Array.isArray(state.board)) {
+        const cards = state.board.map((card) => cardChip(card)).join('');
+        const slots = Array.from(
+          { length: Math.max(0, BOARD_SLOTS - state.board.length) },
+          () => '<span class="empty-slot"></span>',
+        ).join('');
+        center.push(`<div>
+        <div class="center-label">公共牌</div>
+        <div class="cards">${cards}${slots}</div>
+      </div>`);
+      }
+
+      if (Number(state.pot) > 0) {
+        const side = Array.isArray(state.pots) && state.pots.length > 1
+          ? `<div class="sub">${state.pots
+            .map((pot, index) => `${index === 0 ? '主池' : `边池 ${index}`} ${esc(pot.amount)}`)
+            .join(' · ')}</div>`
+          : '';
+        center.push(`<div>
+        <div class="center-label">底池</div>
+        <div class="pot">${esc(state.pot)}</div>${side}
+      </div>`);
+      }
+
+      const blocks = [];
+      if (center.length) blocks.push(`<div class="center">${center.join('')}</div>`);
+
+      // 当前叫数：谁叫的、叫了多少、相对场上骰子总数是多少。
+      // 那个分母是观战最需要的一眼——`3 个 4` 没有分母时判断不了像不像 bluff。
+      if (state.current_call && typeof state.current_call === 'object') {
+        const call = state.current_call;
+        const dice = seatsOf(state).reduce((total, seat) => total + seat.diceCount, 0);
+        const ratio = dice > 0 && Number(call.quantity) > 0
+          ? `场上 ${dice} 颗骰子 · 叫了 ${call.quantity}`
+          : '';
+        // 留言的规范位置是 `last_message`（`current_call` 只有 player/quantity/face）；
+        // `call.message` 留着兼容自己把留言塞进 current_call 的引擎。
+        const sayText = call.message ?? (state.last_message || '');
+        blocks.push(`<div class="call">
+        <div class="who">${esc(call.player_name ?? (call.player != null ? `座位 ${Number(call.player)}` : '?'))} 喊</div>
+        <div class="what">${esc(bidText(call) ?? '—')}</div>
+        ${sayText ? `<div class="say">"${esc(sayText)}"</div>` : ''}
+        ${ratio ? `<div class="sub">${esc(ratio)}</div>` : ''}
+      </div>`);
+      } else if ('current_call' in state && state.current_call == null) {
+        // 已结束的局没有"当前叫数"可言：那一手是被开盅或超时清掉的。
+        // 这时写"还没有人叫"是在屏幕上造一个假事实。
+        const note = isFinished(state) ? '本轮已结束' : '还没有人叫';
+        blocks.push(`<div class="center"><div>
+        <div class="center-label">当前叫数</div><div class="sub">${esc(note)}</div></div></div>`);
+      }
+
+      return blocks.join('');
+    }
+
+    // 搜索范围条。只用到 `min` / `max` 与历史里的数字，不看结果名的含义——
+    // 所以任何"在区间里找点什么"的引擎都能直接用它。
+    function renderRange(state) {
+      const min = Number(state.min);
+      const max = Number(state.max);
+      const guesses = Array.isArray(state.guesses) ? state.guesses : [];
+      if (!Number.isFinite(min) || !Number.isFinite(max) || !(max > min) || !guesses.length) return '';
+
+      const place = (value) => ((Number(value) - min) / (max - min)) * 100;
+      const clamp = (percent) => Math.max(0, Math.min(100, percent));
+      const marks = guesses.map((guess, index) => {
+        const last = index === guesses.length - 1;
+        const title = `${guess.number} ${hintOf(guess.result)}`.trim();
+        return `<span class="mark${last ? ' last' : ''}" style="left:${clamp(place(guess.number)).toFixed(2)}%"
+        title="${esc(title)}"></span>`;
+      }).join('');
+
+      // `Number(null)` 是 0，而 0 是合法坐标——先判空再转数字，
+      // 否则遮挡态会在最左侧画出一根"目标 0"的绿线，等于给了一个假事实。
+      const revealed = secretOf(state, 'target');
+      const target = revealed == null ? null : Number(revealed);
+      const targetMark = target != null && Number.isFinite(target)
+        ? `<span class="mark answer" style="left:${clamp(place(target)).toFixed(2)}%" title="目标 ${esc(target)}"></span>`
+        : '';
+
+      return `<section class="panel">
+      <div class="panel-head">搜索范围<span class="note">${esc(min)} – ${esc(max)}</span></div>
+      <div class="range"><div class="range-track"></div>${marks}${targetMark}</div>
+    </section>`;
+    }
+
+    function renderMetrics(state) {
+      const metrics = metricsOf(state);
+      if (!metrics.length) return '';
+      return `<div class="metrics">${metrics.map((metric) => `<div class="metric">
+      <div class="k">${esc(metric.label)}</div>
+      <div class="v">${esc(metric.value)}${metric.suffix ? `<small>${esc(metric.suffix)}</small>` : ''}</div>
+    </div>`).join('')}</div>`;
+    }
+
+    function renderFeed(state) {
+      const feed = feedOf(state);
+      if (!feed || !feed.items.length) {
+        return `<section class="panel"><div class="panel-head">事件流<span class="note">还没有记录</span></div>
+      <div class="sub">这一局还没有产生事件，等 Agent 落子。</div></section>`;
+      }
+
+      const seats = seatsOf(state);
+      const shown = feed.items.slice(-FEED_LIMIT).reverse();
+      const rows = shown.map((item) => {
+        const seat = item.seat == null ? null : seats[Number(item.seat)];
+        const who = item.who ?? seat?.name ?? '—';
+        const color = item.seat == null ? '' : colorForSeat(Number(item.seat));
+        return `<li class="feed-item" style="--seat:${esc(color || 'var(--border-hi)')}">
+        <span class="feed-dot${item.seat == null ? ' system' : ''}"></span>
+        <span class="feed-who">${esc(who)}</span>
+        <span class="feed-text">${richText(item.text)}</span>
+        ${item.note ? `<span class="feed-note">"${esc(item.note)}"</span>` : ''}
+      </li>`;
+      });
+
+      const cut = feed.items.length > shown.length ? `最近 ${shown.length} / ${feed.items.length} 条` : `${feed.items.length} 条`;
+      return `<section class="panel"><div class="panel-head">事件流 · ${esc(feed.note)}<span class="note">${esc(cut)}</span></div>
+      <ul class="feed-list">${rows.join('')}</ul></section>`;
+    }
+
+    // 侧栏：上一手结果 / 桌参数 / 只有这里能看到的复盘信息。
+    function renderAside(state) {
+      const blocks = [];
+
+      const hand = state.last_hand;
+      if (hand && typeof hand === 'object') {
+        const seats = seatsOf(state);
+        const rows = [];
+        if (hand.reason != null) {
+          rows.push(`<div class="kv"><span class="k">结局</span><span class="v">${esc(hand.reason)}</span></div>`);
+        }
+        if (Array.isArray(hand.awards) && hand.awards.length) {
+          rows.push(`<div class="kv"><span class="k">收池</span><span class="v">${hand.awards.map((award) => {
+            const seat = seats[Number(award.seat)];
+            const name = seat ? seat.name : `座位 ${Number(award.seat)}`;
+            return `${esc(name)} +${esc(award.amount)}`;
+          }).join(' · ')}</span></div>`);
+        }
+        if (Array.isArray(hand.showdown) && hand.showdown.length) {
+          // 摊牌单独一块：`kv` 的右列太窄，两张牌加牌型塞进去必然折行，
+          // 折完之后"谁拿了什么"就读不出来了。
+          const lines = hand.showdown.map((entry) => {
+            const seat = seats[Number(entry.seat)];
+            const name = seat ? seat.name : `座位 ${Number(entry.seat)}`;
+            // 摊牌的底牌**故意不遮**：`last_hand` 在引擎的 `public_view` 里，
+            // 一手打完之后对手本来就看得到。它不在 `secretOf` 管的范围内——
+            // 那不是"漏了一个读取口"，而是这类牌面从来就不是秘密。
+            const cards = Array.isArray(entry.hole) ? entry.hole.map((card) => cardChip(card)).join('') : '';
+            return `<div class="showdown-row"><span class="sd-name">${esc(name)}</span>
+          <span class="cards">${cards}</span><span class="sd-hand">${esc(entry.hand ?? '')}</span></div>`;
+          });
+          rows.push(`<div class="sub-label">摊牌</div><div class="showdown">${lines.join('')}</div>`);
+        }
+        if (rows.length) {
+          blocks.push(`<div class="aside-panel"><div class="panel-head">上一手</div>${rows.join('')}</div>`);
+        }
+      }
+
+      const table = state.table;
+      if (table && typeof table === 'object' && !Array.isArray(table)) {
+        const rows = Object.entries(table).map(([key, value]) => {
+          const text = Array.isArray(value) ? value.join(' / ') : String(value);
+          return `<div class="kv"><span class="k">${esc(key)}</span><span class="v">${esc(text)}</span></div>`;
+        });
+        blocks.push(`<div class="aside-panel"><div class="panel-head">桌面参数</div><div class="kv">${rows.join('')}</div></div>`);
+      }
+
+      const review = [];
+      const seed = secretOf(state, 'seed');
+      if (seed != null) review.push(`<div class="kv"><span class="k">seed</span><span class="v mono">${esc(seed)}</span></div>`);
+      const deck = secretCount(state, 'deck');
+      if (deck) review.push(`<div class="kv"><span class="k">牌堆</span><span class="v">剩 ${deck} 张</span></div>`);
+      if (review.length) {
+        blocks.push(`<div class="aside-panel"><div class="panel-head">复盘信息
+        <span class="note">仅此处可见</span></div>${review.join('')}</div>`);
+      }
+
+      if (!blocks.length) return '';
+      return `<section class="panel">${blocks.join('')}</section>`;
+    }
+
+    function renderRaw(state) {
+      // 关掉上帝视角就连原始 JSON 一起收起来：那份 JSON 里的牌面与骰面
+      // 是遮不住的部分——把开关做成"只遮座位卡"等于骗人。
+      if (!view.secrets) {
+        return `<div class="raw"><div class="raw-note">上帝视角已关闭，原始状态一并隐藏（其中含牌面与骰面）。</div></div>`;
+      }
+      const text = JSON.stringify(state, null, 2) ?? 'null';
+      return `<details class="raw"><summary>原始状态（引擎自己的 JSON）</summary><pre>${esc(text)}</pre></details>`;
+    }
+
+    // 舞台的空态：没有凭证 / 没有对局 / 读不到列表。
+    //
+    // 三种都要能出现。只写"暂无对局"会让 403 看起来像"还没有人开局"——
+    // 而这两种情况的下一步动作完全不同（去要 token，还是等 Agent）。
+    function renderBlank(problem) {
+      if (!adminToken()) {
+        return `<div class="blank"><div class="big">这个页面还没有凭证</div>
+      <div>用 <code>/admin?token=&lt;ADMIN_TOKEN&gt;</code> 打开才能拉到对局</div>
+      <div>token 在服务启动日志里，或由 <code>AGENT_GAME_ADMIN_TOKEN</code> 指定</div>
+      ${problem ? `<div class="problem">${esc(problem)}</div>` : ''}</div>`;
+      }
+      if (problem) {
+        return `<div class="blank"><div class="big">读不到对局列表</div>
+      <div class="problem">${esc(problem)}</div></div>`;
+      }
+      return `<div class="blank"><div class="big">暂无对局</div>
+      <div>让 Agent 连上来开一局，这里会自动出现</div></div>`;
+    }
+
+    // 舞台 HTML 的**纯函数**形式：给定一局，产出这一屏。
+    // 和 DOM 分开是为了让 `tools/verify-admin-ui.js` 能在没有浏览器的情况下
+    // 直接跑它——页面的排版逻辑是最容易悄悄坏掉的部分（少一个转义点、
+    // 事件流顺序反了），而那些都看不出来"有没有崩"。
+    function stageHtml(game) {
+      const state = game.state ?? {};
+      const feed = renderFeed(state);
+      const aside = renderAside(state);
+      // 侧栏没有内容时（单人局没有摊牌与桌参数）就让事件流占满整行：
+      // 留一个空列会让"这一屏只有半个面板"看起来像加载失败。
+      const columns = aside
+        ? `<div class="cols">${feed}${aside}</div>`
+        : `<div class="cols single">${feed}</div>`;
+      return [
+        stageHead(game),
+        renderMetrics(state),
+        renderRange(state),
+        renderBoard(state),
+        renderSeats(game, state),
+        columns,
+        renderRaw(state),
+      ].filter(Boolean).join('');
+    }
+
+    function renderStage(force) {
+      const stage = document.getElementById('stage');
+      const game = selectedGame();
+      if (!game) {
+        stage.innerHTML = renderBlank();
+        view.renderedSig = null;
+        return;
+      }
+      // 状态没变就不重绘：卡片不会闪，选中的文字不会丢。
+      // 上帝视角开关要参与签名，否则切换后画面停在旧的那一份。
+      // 签名必须含 session_id：两张状态一模一样的桌子（都停在 waiting）切换时，
+      // 只比 state 会判定"没变"，舞台就停在上一局。
+      const sig = `${String(game.session_id ?? '')}|${signOf(game)}|${view.secrets ? 1 : 0}`;
+      if (!force && sig === view.renderedSig) return;
+      view.renderedSig = sig;
+      stage.innerHTML = stageHtml(game);
+    }
+
+    // ── 数据 ──
+    //
+    // 观战的"最后动作"只能是**本页观察到**的信息：接口没有这一项。
+    // 所以这里记三件事——首次看到、最后一次看到变化、以及当时的轮次。
+    function observe(games, now) {
+      const alive = new Set();
+      for (const game of games) {
+        const sid = String(game.session_id ?? '');
+        alive.add(sid);
+        const sig = signOf(game);
+        const state = game.state ?? {};
+        const turn = state.current_turn == null ? null : Number(state.current_turn);
+        const previous = view.observed.get(sid);
+
+        if (!previous) {
+          view.observed.set(sid, {
+            sig,
+            firstSeen: now,
+            changedAt: null,
+            turn,
+            turnAt: null,
+          });
+          continue;
+        }
+        if (previous.sig !== sig) {
+          previous.sig = sig;
+          previous.changedAt = now;
+        }
+        // 轮到别人了：计时器从这一次观测起算，之前那一段不知道有多长。
+        if (previous.turn !== turn) {
+          previous.turn = turn;
+          previous.turnAt = now;
+        }
+      }
+      // 被回收的对局不再占位
+      for (const sid of [...view.observed.keys()]) {
+        if (!alive.has(sid)) view.observed.delete(sid);
+      }
+    }
+
+    function sortGames(games) {
+      // 在播的在前；同组内按"最近有动作"倒序，没有观测记录的退到开局时间。
+      // 不引入状态名优先级表——新引擎的终态名不需要回来加一行。
+      const weight = (game) => {
+        const sid = String(game.session_id ?? '');
+        const observed = view.observed.get(sid) ?? {};
+        return observed.changedAt ?? observed.firstSeen ?? 0;
+      };
+      return games.slice().sort((left, right) => {
+        const doneLeft = isFinished(left.state ?? {}) ? 1 : 0;
+        const doneRight = isFinished(right.state ?? {}) ? 1 : 0;
+        return doneLeft - doneRight || weight(right) - weight(left) ||
+          Number(right.created_at ?? 0) - Number(left.created_at ?? 0);
+      });
+    }
+
+    function updateCounters(games) {
+      const live = games.filter((game) => !isFinished(game.state ?? {})).length;
+      document.getElementById('count-live').textContent = String(live);
+      document.getElementById('count-done').textContent = String(games.length - live);
+      document.getElementById('rail-count').textContent = `${games.length} 局`;
+    }
+
+    function pickDefault() {
+      // 自动跟随：新出现的一局直接切过去；否则选"最近有动作"的那一局。
+      const live = view.games.filter((game) => !isFinished(game.state ?? {}));
+      const pool = live.length ? live : view.games;
+      return pool.length ? String(pool[0].session_id ?? '') : null;
+    }
+
+    // 拿到一份列表之后：校准时钟 → 记录观测 → 排序 → 决定看哪一局 → 画。
+    function applyGames(games, anchorMs) {
+      const now = Date.now();
+      calibrateClock(anchorMs);
+      observe(games, now);
+
+      const known = new Set(view.games.map((game) => String(game.session_id ?? '')));
+      const appeared = games.some((game) => !known.has(String(game.session_id ?? '')));
+
+      view.games = sortGames(games);
+      updateCounters(view.games);
+
+      if (view.selected != null && !view.games.some((game) => String(game.session_id ?? '') === view.selected)) {
+        // 被观战的那局被回收了：切到还有的局（`pickDefault` 选不到就回到空态）。
+        view.selected = pickDefault();
+      } else if (view.selected == null || (view.follow && appeared)) {
+        view.selected = pickDefault();
+      }
+      rememberSelection(view.selected);
+      renderRail();
+      renderStage(appeared);
+    }
+
+    async function refresh() {
+      if (view.inFlight) {
+        // 拉到一半又来了一次"状态变了"：记下来，等这一轮结束再拉一次。
+        // 直接丢掉会让页面停在过期的画面上，直到下一次有人动——
+        // 而"下一次"可能很久以后。
+        view.reloadPending = true;
+        return;
+      }
+      view.inFlight = true;
+      try {
+        const body = await adminFetch(API.games);
+        applyGames(body.games ?? [], body.process_started_at);
+      } catch (error) {
+        document.getElementById('rail-list').innerHTML =
+          `<div class="rail-error">读取失败<br><code>${esc(error.message)}</code></div>`;
+        // 手上没有可看的对局时，原因要落在舞台上：只留在左栏会让人以为
+        // 舞台还在加载。已经有对局在播则保留画面，别把正在看的那桌擦掉。
+        if (selectedGame() == null) {
+          document.getElementById('stage').innerHTML = renderBlank(error.message);
+        }
+      } finally {
+        view.inFlight = false;
+      }
+      if (view.reloadPending) {
+        view.reloadPending = false;
+        refresh();
+      }
+    }
+
+    // ── 时钟 ──
+    //
+    // 只改文本，不重绘：否则每秒重建一次 DOM，牌面会闪、选中会丢。
+    function tick() {
+      const now = Date.now();
+      for (const node of document.querySelectorAll('[data-ago]')) {
+        const at = Number(node.dataset.ago);
+        if (!Number.isFinite(at)) continue;
+        const seconds = Math.max(0, Math.round((now - at) / 1000));
+        node.textContent = seconds < 2 ? '刚刚' : `${seconds} 秒前`;
+      }
+      for (const node of document.querySelectorAll('[data-elapsed]')) {
+        const at = Number(node.dataset.elapsed);
+        if (!Number.isFinite(at)) continue;
+        node.textContent = `已经过 ${formatSpan(now - at)}`;
+      }
+      for (const node of document.querySelectorAll('[data-since]')) {
+        const at = Number(node.dataset.since);
+        if (!Number.isFinite(at)) continue;
+        node.textContent = `行动 ${Math.max(0, Math.round((now - at) / 1000))} 秒`;
+      }
+    }
+
+    // ── 连接 ──
     //
     // 浏览器不能给 WebSocket 设自定义头，token 走查询参数；不匹配服务端返回 403。
     // 推送内容只有 `{type: "state_changed"}`，不含任何状态——秘密信息永远通过
     // 带 token 的 HTTP 接口取，不经过这条连接。
+    let pollTimer = null;
+
+    function setConnection(kind, text) {
+      const dot = document.querySelector('#conn .dot');
+      dot.className = `dot ${kind === 'live' ? 'live' : kind === 'closed' ? 'warn' : 'dead'}`;
+      document.getElementById('conn-text').textContent = text;
+    }
+
+    function startPolling() {
+      if (pollTimer != null) return;
+      pollTimer = setInterval(refresh, POLL_MS);
+    }
+
+    function stopPolling() {
+      if (pollTimer == null) return;
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+
     function connect() {
-      if (!window.ADMIN_TOKEN) {
-        document.getElementById('ws-indicator').innerHTML =
-          '<span class="dot dead"></span> 未注入 token（只读，接口会 403）';
+      const presented = adminToken();
+      if (!presented) {
+        setConnection('dead', '无 token，只读空转');
+        startPolling();
         return;
       }
       const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${scheme}//${location.host}${API.ws}?token=${encodeURIComponent(window.ADMIN_TOKEN)}`;
-      const ws = new WebSocket(url);
+      const url = `${scheme}//${location.host}${API.ws}?token=${encodeURIComponent(presented)}`;
+      let socket;
+      try {
+        socket = new WebSocket(url);
+      } catch (error) {
+        setConnection('closed', '连接失败，重试中');
+        startPolling();
+        setTimeout(connect, RECONNECT_MS);
+        return;
+      }
 
-      ws.addEventListener('open', () => {
-        document.getElementById('ws-indicator').innerHTML =
-          '<span class="dot live"></span> WebSocket 实时推送';
+      socket.addEventListener('open', () => {
+        setConnection('live', '实时推送');
+        stopPolling();
         refresh();
       });
 
-      ws.addEventListener('close', () => {
-        document.getElementById('ws-indicator').innerHTML =
-          '<span class="dot dead"></span> 已断开，<a href="javascript:location.reload()" style="color:var(--blue)">刷新</a>';
+      socket.addEventListener('message', () => {
+        // 推的只是一个信号，内容还是靠拉一次全量
+        const dot = document.querySelector('#conn .dot');
+        dot.classList.remove('pulse');
+        void dot.offsetWidth;
+        dot.classList.add('pulse');
+        refresh();
       });
 
-      ws.addEventListener('message', () => {
-        refresh();
-        if (activeId) showDetail(activeId);
-        const badge = document.getElementById('event-badge');
-        badge.classList.remove('show');
-        void badge.offsetWidth; // 强制重排，让动画重播
-        badge.classList.add('show');
+      socket.addEventListener('close', () => {
+        setConnection('closed', '已断开，轮询中');
+        startPolling();
+        setTimeout(connect, RECONNECT_MS);
       });
+
+      socket.addEventListener('error', () => socket.close());
     }
 
-    // 先拉一次列表：即使 WS 连不上（比如没带 token），也能看到"未授权"
-    // 这类明确错误，而不是一片空白。
+    // ── 开关 ──
+    function syncToggles() {
+      const secrets = document.getElementById('toggle-secrets');
+      secrets.classList.toggle('on', view.secrets);
+      secrets.setAttribute('aria-pressed', view.secrets ? 'true' : 'false');
+
+      const follow = document.getElementById('toggle-follow');
+      follow.classList.toggle('on', view.follow);
+      follow.setAttribute('aria-pressed', view.follow ? 'true' : 'false');
+    }
+
+    document.getElementById('toggle-secrets').addEventListener('click', () => {
+      view.secrets = !view.secrets;
+      syncToggles();
+      rememberSelection(view.selected);
+      renderStage(true);
+    });
+
+    document.getElementById('toggle-follow').addEventListener('click', () => {
+      view.follow = !view.follow;
+      syncToggles();
+      if (view.follow) view.selected = pickDefault();
+      // 跟随开关也是地址的一部分：关掉跟随再刷新会回到跟随态，那等于"我的选择
+      // 只活到下一次刷新"。这里立刻写回，链接与画面保持一致。
+      rememberSelection(view.selected);
+      renderRail();
+      renderStage(true);
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refresh();
+    });
+
+    // 开关的初始状态也要同步：`?mask=1` 打开的页面如果按钮还是"已开启"的
+    // 高亮，人第一眼就会以为牌面是被藏起来了还是没藏。
+    syncToggles();
+    // 注入的 token 存一份：地址栏里的 token 会在第一次回写时被抹掉，
+    // 之后刷新页面还得能继续看。
+    rememberToken();
+    forgetTokenInUrl();
+    setInterval(tick, 1000);
     refresh();
     connect();
   </script>
