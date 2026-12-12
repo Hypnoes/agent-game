@@ -34,3 +34,6 @@ mutants-*.txt
 # 录制文件里是摊开的底牌、骰面与 seed：`--record-dir` 的示例路径就在仓库内，
 # 忘了拒掉的话 `git add -A` 会把秘密写进历史。
 /replays/
+
+# 本地助手工作区（会话记忆等，不进版本库）
+.workbuddy/
