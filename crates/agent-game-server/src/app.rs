@@ -15,7 +15,7 @@ pub fn create_app(state: AppState) -> axum::Router {
         .merge(crate::mcp::router(&state))
         .with_state(state);
 
-    // `/` 与 `/admin` 都挂在同一层：前者给探活脚本，后者是仪表盘
+    // `/` 与 `/admin` 都挂在同一层：前者给探活脚本，后者是观战大厅
     router = router.layer(tower_http::trace::TraceLayer::new_for_http());
     router
 }

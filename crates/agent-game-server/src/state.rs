@@ -110,6 +110,23 @@ impl AppState {
     pub fn session_count(&self) -> usize {
         self.manager.len()
     }
+
+    /// 进程启动时刻的墙钟毫秒（Unix 纪元）。
+    ///
+    /// `Instant` 只能算差值——快照里的 `created_at` 就是这种偏移（由
+    /// `GameManager::started` 度量，与本字段同一个进程起点）。观战页要把偏移
+    /// 加回**绝对时间**才能显示"开局 18:22:41"，所以这里给出锚点：现在减去
+    /// 已经过的时长。
+    ///
+    /// 不用页面自己"拿最新一局的 `created_at` 反推"：那等于假设最新那一局刚刚
+    /// 开局，于是每刷新一次锚点就往后挪，屏幕上所有开局时间跟着漂。
+    #[must_use]
+    pub fn started_at_unix_ms(&self) -> u128 {
+        let elapsed = self.started_at.elapsed();
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |now| now.saturating_sub(elapsed).as_millis())
+    }
 }
 
 /// 指定提示词目录，并**立即应用到所有引擎的模板仓库**。
@@ -240,6 +257,24 @@ mod tests {
     fn version_comes_from_cargo() {
         let state = AppState::with_defaults("x".to_owned());
         assert_eq!(state.version(), env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn started_at_unix_ms_is_an_absolute_instant() {
+        // 观战页用它与 `created_at` 相加得出"开局 18:22:41"。若这里返回的是
+        // 进程内偏移（几百毫秒），页面会把 2026 年的对局显示成 1970 年。
+        let state = AppState::with_defaults("x".to_owned());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let started = state.started_at_unix_ms();
+        assert!(
+            started > 1_600_000_000_000,
+            "应该是 Unix 毫秒而不是进程内偏移：{started}"
+        );
+        assert!(started <= now, "启动时刻不可能在未来：{started} > {now}");
+        assert!(now - started < 5_000, "刚构造的状态，差值应是毫秒级");
     }
 
     #[test]
