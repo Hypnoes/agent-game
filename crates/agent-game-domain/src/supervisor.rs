@@ -59,6 +59,29 @@ impl GameManager {
         &self.registry
     }
 
+    /// 进程启动时刻的墙钟毫秒（Unix 纪元）。
+    ///
+    /// 快照里的 `created_at_ms` 是相对**本 manager 的起点**的偏移（见
+    /// [`Self::snapshots`]），把它加回这个锚点才是绝对时间。观战的"开局
+    /// 18:22:41"与录制的 meta 都靠它。
+    #[must_use]
+    pub fn started_at_unix_ms(&self) -> u128 {
+        let elapsed = self.started.elapsed();
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |now| now.saturating_sub(elapsed).as_millis())
+    }
+
+    /// 距进程启动的毫秒数：`created_at_ms` 就活在这条时间轴上。
+    ///
+    /// 用它减去某局的 `created_at_ms`，得到的是**距那一局开局多久**（录制的
+    /// 每帧记的就是这个 `t`）。要"那一局的绝对开局时刻"，走的是
+    /// `started_at_unix_ms() + created_at_ms`——两者不能混。
+    #[must_use]
+    pub fn elapsed_ms(&self) -> u128 {
+        self.started.elapsed().as_millis()
+    }
+
     /// 当前对局数量（测试与 `/health` 用）。
     #[must_use]
     pub fn len(&self) -> usize {

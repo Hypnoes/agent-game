@@ -479,7 +479,12 @@ async fn a_missing_session_rejects_the_action_before_waiting() {
 async fn every_admin_endpoint_requires_a_token() {
     let app = create_app(state());
 
-    for uri in ["/api/v1/admin/games", "/api/v1/admin/games/anything"] {
+    for uri in [
+        "/api/v1/admin/games",
+        "/api/v1/admin/games/anything",
+        "/api/v1/admin/replays",
+        "/api/v1/admin/replays/anything",
+    ] {
         let (status, _body) = call(app.clone(), "GET", uri, None, &[]).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri} 没有鉴权");
 
@@ -591,6 +596,231 @@ async fn the_dashboard_only_injects_the_token_when_shown_it() {
 
     let (status, _body) = call(app, "GET", &format!("/admin?token={ADMIN}"), None, &[]).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+// ═══════════════════════════════════════════
+// 回放
+// ═══════════════════════════════════════════
+
+fn replay_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("agent-game-http-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const SAMPLE_REPLAY: &str = concat!(
+    "{\"kind\":\"meta\",\"session_id\":\"abc12345\",\"game_type\":\"guess_number\",",
+    "\"display_name\":\"猜数字\",\"started_at_unix_ms\":1700000000000}\n",
+    "{\"t\":0,\"seq\":1,\"state\":{\"status\":\"in_progress\"}}\n",
+    "{\"t\":1500,\"seq\":2,\"state\":{\"status\":\"won\"}}\n",
+);
+
+#[tokio::test]
+async fn replays_need_the_admin_token() {
+    // 录制文件里是**全部秘密**（底牌、骰面、seed）。这两个端点和 `/games` 一样
+    // 必须过 token——少了它，等于给了一份可下载的完整复盘。
+    let app = create_app(state());
+    for uri in ["/api/v1/admin/replays", "/api/v1/admin/replays/abc12345"] {
+        let (status, _body) = call(app.clone(), "GET", uri, None, &[]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri} 不能匿名访问");
+    }
+}
+
+#[tokio::test]
+async fn replays_are_empty_and_honest_when_recording_is_off() {
+    // 没开 `--record-dir`：列表是空的，但 `recording: false` 让页面能说出
+    // "没开录制"，而不是"什么都没有"。
+    let app = create_app(state());
+    let (status, body) = call(
+        app.clone(),
+        "GET",
+        "/api/v1/admin/replays",
+        None,
+        &[("x-admin-token", ADMIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["recording"], false);
+    assert_eq!(body["replays"].as_array().unwrap().len(), 0);
+
+    let (status, _body) = call(
+        app,
+        "GET",
+        "/api/v1/admin/replays/abc12345",
+        None,
+        &[("x-admin-token", ADMIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "没开录制时详情是 404");
+}
+
+#[tokio::test]
+async fn replays_are_listed_and_served_from_the_record_dir() {
+    let dir = replay_dir("list");
+    std::fs::write(dir.join("abc12345.jsonl"), SAMPLE_REPLAY).unwrap();
+
+    let mut state = state();
+    state.recorder = Some(Arc::new(
+        agent_game_server_server::recorder::Recorder::open(&dir).unwrap(),
+    ));
+    let app = create_app(state);
+
+    let (status, body) = call(
+        app.clone(),
+        "GET",
+        "/api/v1/admin/replays",
+        None,
+        &[("x-admin-token", ADMIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["recording"], true);
+    let rows = body["replays"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "abc12345");
+    assert_eq!(rows[0]["frame_count"], 2);
+    assert_eq!(rows[0]["duration_ms"], 1500);
+    assert_eq!(rows[0]["display_name"], "猜数字");
+
+    let (status, body) = call(
+        app.clone(),
+        "GET",
+        "/api/v1/admin/replays/abc12345",
+        None,
+        &[("x-admin-token", ADMIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = body["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["t"], 0);
+    assert_eq!(frames[1]["state"]["status"], "won");
+    assert_eq!(body["meta"]["started_at_unix_ms"], 1_700_000_000_000u64);
+
+    let (status, _body) = call(
+        app,
+        "GET",
+        "/api/v1/admin/replays/deadbeef",
+        None,
+        &[("x-admin-token", ADMIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "不存在的录制是 404");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_traversal_shaped_replay_id_is_rejected_as_invalid_input() {
+    // id 来自 URL，拼路径前必须过字符集校验；否则 `../` 能读到进程能读的
+    // 任何文件——而这条路只需要一个 admin token。
+    //
+    // 断言要落在"被校验挡住"上，而不是"恰好 404"：把录制文件放在目录**外面**，
+    // 校验一旦被删，`..%2Fescaped` 会真的读到它并返回 200。只断言"客户端错误"
+    // 的话 404 也能过，那证明不了任何事。
+    let root = replay_dir("traversal");
+    let dir = root.join("inside");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(root.join("escaped.jsonl"), SAMPLE_REPLAY).unwrap();
+
+    let mut state = state();
+    state.recorder = Some(Arc::new(
+        agent_game_server_server::recorder::Recorder::open(&dir).unwrap(),
+    ));
+    let app = create_app(state);
+
+    for uri in [
+        "/api/v1/admin/replays/..%2Fescaped",
+        "/api/v1/admin/replays/..%2F..%2Fetc%2Fpasswd",
+        "/api/v1/admin/replays/..",
+        "/api/v1/admin/replays/ok.txt",
+    ] {
+        let (status, body) = call(app.clone(), "GET", uri, None, &[("x-admin-token", ADMIN)]).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{uri} 必须被 id 校验挡成 400，实际 {status}：{body}"
+        );
+        assert_eq!(body["error"]["code"], "invalid_input", "{uri}: {body}");
+    }
+
+    // 反证：目录外那个文件确实存在，且用合法 id 读不到它
+    let (status, _body) = call(
+        app,
+        "GET",
+        "/api/v1/admin/replays/escaped",
+        None,
+        &[("x-admin-token", ADMIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "目录外的东西不该被读到");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_a_recording_is_a_client_error() {
+    // 文档把失败分成五档，其中"文件不是录制"与"读盘失败"分别落到 400 / 500：
+    // 前者是调用方拿错了文件，后者是磁盘出了问题，运维的处理完全不同。
+    let dir = replay_dir("not-a-recording");
+    std::fs::write(dir.join("bad.jsonl"), "{\"t\":0}\n").unwrap();
+    let mut state = state();
+    state.recorder = Some(Arc::new(
+        agent_game_server_server::recorder::Recorder::open(&dir).unwrap(),
+    ));
+    let app = create_app(state);
+
+    let (status, body) = call(
+        app,
+        "GET",
+        "/api/v1/admin/replays/bad",
+        None,
+        &[("x-admin-token", ADMIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_input", "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_unreadable_recording_is_a_server_error() {
+    // 目录顶替文件：id 合法、文件"存在"，但读不出来。这一档必须是 500——
+    // 报成 400 会让运维去查请求，而问题在磁盘上。
+    let dir = replay_dir("unreadable");
+    std::fs::create_dir_all(dir.join("locked.jsonl")).unwrap();
+    let mut state = state();
+    state.recorder = Some(Arc::new(
+        agent_game_server_server::recorder::Recorder::open(&dir).unwrap(),
+    ));
+    let app = create_app(state);
+
+    let (status, body) = call(
+        app,
+        "GET",
+        "/api/v1/admin/replays/locked",
+        None,
+        &[("x-admin-token", ADMIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"]["code"], "internal", "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn recording_off_is_checked_before_the_id() {
+    // 顺序也是契约的一部分：没开录制时，非法 id 也只是 404（"功能没开"），
+    // 而不是 400（"你的 id 写错了"）。
+    let app = create_app(state());
+    let (status, _body) = call(
+        app,
+        "GET",
+        "/api/v1/admin/replays/..%2Fetc",
+        None,
+        &[("x-admin-token", ADMIN)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 // ═══════════════════════════════════════════

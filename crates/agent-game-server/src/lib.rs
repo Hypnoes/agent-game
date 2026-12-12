@@ -12,6 +12,8 @@
 //! GET  /api/v1/games/{session_id}/players/{player_index}
 //! GET  /api/v1/admin/games
 //! GET  /api/v1/admin/games/{session_id}
+//! GET  /api/v1/admin/replays
+//! GET  /api/v1/admin/replays/{id}
 //! POST /api/v1/admin/prompts/reload
 //! GET  /admin?token=
 //! GET  /api/v1/admin/ws?token=
@@ -25,6 +27,7 @@ pub mod error;
 pub mod games;
 pub mod mcp;
 pub mod poller;
+pub mod recorder;
 pub mod state;
 
 pub use app::create_app;
