@@ -1,0 +1,9 @@
+# 仓库里的文本一律以 LF 存储、以 LF 检出。
+#
+# 不加这一条时，检出后的行尾取决于各人的 `core.autocrlf`：Windows 上默认是
+# `true`，于是同样的提交在 Windows 上是 CRLF、在 Linux 上是 LF。提示词模板
+# （`crates/agent-game-core/assets/*.toml`）是按字节比对的——测试用含 `\n` 的
+# 多行 needle 断言模板内容，CRLF 检出会让它在 Windows 上恒红，而代码一行没错。
+#
+# `text=auto` 让 Git 自己判断二进制（图片、字体等不受影响）。
+* text=auto eol=lf

@@ -457,6 +457,7 @@ Get-ChildItem "$env:CARGO_TARGET_DIR\release\libagent_game*.rlib" | ForEach-Obje
 | 语言 | 注释、文档、错误消息、提示词一律中文 |
 | `unsafe` | workspace 级 `forbid` |
 | `unwrap` / `expect` | 非测试代码禁止（`clippy.toml` 里对测试放行） |
+| 行尾 | 一律 LF（`.gitattributes` 里 `* text=auto eol=lf`）。提示词模板是按字节比的，CRLF 检出会让 `prompts_show_every_seat_contribution_last_action_and_side_pots` 在本机恒红，而代码一行没错 |
 | 行宽 | 交给 `rustfmt`；中文注释按显示宽度算会误报，因此不设 `max_width` |
 | 错误 | 请求路径上的所有失败都走 `Result`，不 `panic` |
 | 时间 | 代码里用 `Instant`；只有跨进程的展示值才转成毫秒 |
