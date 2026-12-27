@@ -8,6 +8,8 @@
 // 管不到它。测试里 unwrap 就是"断言这里必须成功"。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 /// 入场必须带的名片：昵称 + 头像。
 ///
 /// 校验住在框架层（`GameManager::act`），REST 与 MCP 共用同一份，所以这里的每个
@@ -1370,6 +1372,69 @@ async fn joining_without_a_profile_is_rejected() {
             "{payload} 的拒绝理由应点名 {named}：{body}"
         );
     }
+}
+
+/// 入口过滤只有在每条路径都实测过才算有看门：REST 新建走 lobby 的过滤，
+/// REST `join` 又各自过校验器与 `setup_conflict`，最后才把动作交给引擎。
+/// 用记录实际 `CreateParams` 的探针引擎遍历 `PROFILE_KEYS`：任何一处漏掉
+/// 名片字段都会让校验器拒绝或让 setup_conflict 返回冲突，并且日志断言直接红。
+#[tokio::test]
+async fn rest_profile_keys_never_reach_validate_conflict_or_engine() {
+    let (registry, log) = support::profile_probe_registry();
+    let state = AppState::new(
+        registry,
+        agent_game_server_core::Config::default(),
+        ADMIN.to_owned(),
+    );
+    let app = create_app(state.clone());
+
+    let create_body = Value::Object(support::profile_params("Alice", AVATAR)).to_string();
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/api/v1/games/liars_dice",
+        Some(&create_body),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "REST 新建应过滤名片字段：{created}");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    let second_avatar =
+        r##"<svg viewBox="0 0 8 8"><rect width="3" height="3" fill="#eaf"/></svg>"##;
+    for (nickname, avatar) in [("Alice", AVATAR), ("Bob", second_avatar)] {
+        let mut body = support::profile_params(nickname, avatar);
+        body.insert("action".to_owned(), Value::from("join"));
+        let (status, joined) = call(
+            app.clone(),
+            "POST",
+            &format!("/api/v1/games/{sid}/actions"),
+            Some(&Value::Object(body).to_string()),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{nickname} 入场失败：{joined}");
+    }
+
+    {
+        let log = log.lock().unwrap();
+        support::assert_profile_free(&log.created, "REST 新建的引擎工厂");
+        support::assert_profile_free(&log.conflicts, "REST join 的 setup_conflict");
+        support::assert_profile_free(&log.actions, "REST join 到达引擎的动作参数");
+        assert!(
+            log.actions
+                .iter()
+                .any(|keys| keys.iter().any(|key| key == "player_name")),
+            "框架要把昵称填进 player_name：{:?}",
+            log.actions
+        );
+    }
+    support::assert_profile_free(&support::take_validator_seen(), "REST 的 validate_create");
+    assert_eq!(
+        state.manager.get(&sid).unwrap().roster().len(),
+        2,
+        "两位不同名片的玩家应坐在同一张 REST 桌上"
+    );
 }
 
 /// 头像里的脚本必须在入口被拒，而不是"存下来、由页面负责不要执行"。

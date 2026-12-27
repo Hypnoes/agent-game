@@ -1810,6 +1810,7 @@ const ATLAS_WIDTH = 2048;
         }
 
         const label = seatLabel(game, seat);
+        const entranceKey = `seat:${slot.index}:${slot.scale.toFixed(2)}`;
 
         // 台面投影：座位"坐在桌边"，所以给一枚落在桌面上的影子。
         items.push({ kind: 'glow', id: `seat-shadow:${slot.scale.toFixed(2)}`, x: slot.x, y: slot.y + 30 * slot.scale, rx: 30 * slot.scale, ry: 9 * slot.scale, color: '#000000', alpha: 0.45 });
@@ -1824,6 +1825,7 @@ const ATLAS_WIDTH = 2048;
           items.push({
             kind: 'avatar',
             id: `avatar:${slot.index}:${slot.scale.toFixed(2)}:${card.avatar}`,
+            entranceKey,
             avatar: uri,
             label,
             color,
@@ -1834,7 +1836,7 @@ const ATLAS_WIDTH = 2048;
           });
         } else {
           // 没有头像（老录制 / 单人局）：画一枚按座位号配色的首字母章。
-          items.push({ kind: 'circle', id: `face:${slot.index}:${slot.scale.toFixed(2)}`, x: slot.x, y: slot.y - 12, r: 31 * slot.scale, fill: color, alpha: seat.out ? 0.35 : 0.85 });
+          items.push({ kind: 'circle', id: `face:${slot.index}:${slot.scale.toFixed(2)}`, entranceKey, x: slot.x, y: slot.y - 12, r: 31 * slot.scale, fill: color, alpha: seat.out ? 0.35 : 0.85 });
           items.push({
             kind: 'text',
             id: `text:initial:${label}:${slot.scale.toFixed(2)}`,
@@ -1851,6 +1853,7 @@ const ATLAS_WIDTH = 2048;
         items.push({
           kind: 'ring',
           id: `ring:${active ? 3 : 2}:${seat.out ? 1 : 0}:${slot.scale.toFixed(2)}`,
+          entranceKey,
           x: slot.x,
           y: slot.y - 12,
           r: 33 * slot.scale,
@@ -1984,7 +1987,9 @@ const ATLAS_WIDTH = 2048;
 
         // 手牌 / 骰子：画在座位内侧（朝桌子那边）。
         const towardCenter = slot.y < cy ? 1 : -1;
-        const handY = slot.y + towardCenter * 46 * slot.scale;
+        // 名牌从 slot.y + 15*scale 延伸到 +45*scale；牌面中心要越过名牌底边
+        // （含 30.8*scale/2 才不至于压住昵称与副行），同时不能盖住头像。
+        const handY = slot.y + towardCenter * 66 * slot.scale;
         if (Array.isArray(seat.cards) && seat.cards.length) {
           drawHand(items, seat.cards, slot.x, handY, 'card');
         } else if (Array.isArray(seat.dice) && seat.dice.length) {
@@ -2338,7 +2343,15 @@ const ATLAS_WIDTH = 2048;
         });
         image.src = uri;
         const ready = await loaded;
-        return await createImageBitmap(ready, { resizeWidth: 128, resizeHeight: 128, resizeQuality: 'high' });
+        // Chromium 对 SVG `<img>` 直接 createImageBitmap({resize...}) 可能得到全透明
+        // 位图；先画进 128×128 canvas 再转 bitmap，两条后端都能拿到有像素的头像。
+        const raster = document.createElement('canvas');
+        raster.width = 128;
+        raster.height = 128;
+        const ctx = raster.getContext('2d');
+        if (ctx == null) return null;
+        ctx.drawImage(ready, 0, 0, 128, 128);
+        return await createImageBitmap(raster);
       } catch {
         return null;
       }
@@ -2686,8 +2699,9 @@ const ATLAS_WIDTH = 2048;
     // 没有显卡的机器上就会"座位直接出现"——那是两种页面。
     function itemScale(item, now) {
       if (item.kind !== 'avatar' && item.kind !== 'circle' && item.kind !== 'ring') return 1;
-      if (!venue.bornAt.has(item.id)) venue.bornAt.set(item.id, now);
-      return 0.6 + 0.4 * seatEntrance(now - venue.bornAt.get(item.id), 0);
+      const key = item.entranceKey ?? item.id;
+      if (!venue.bornAt.has(key)) venue.bornAt.set(key, now);
+      return 0.6 + 0.4 * seatEntrance(now - venue.bornAt.get(key), 0);
     }
 
     // 场景 → 一次绘制所需的实例数组（WebGPU 用）。
@@ -2729,7 +2743,7 @@ const ATLAS_WIDTH = 2048;
     // 头像缓存与入场时刻表都按"当前场景还用到哪些"回收。
     //
     // 只增不删的话，长开的观战页每换一桌/每换一次头像就多留一张 128×128 位图
-    // （约 64KB），`bornAt` 还会以整段头像 SVG 为键留着；`entranceRunning`
+    // （约 64KB），`bornAt` 还会留着旧座位的入场时刻；`entranceRunning`
     // 每帧遍历全部历史。而这里只缓存成功的位图，失败的下次还会重试。
     function pruneAvatarCache(scene) {
       const live = new Set();
@@ -2737,7 +2751,7 @@ const ATLAS_WIDTH = 2048;
       for (const item of scene.items) {
         if (item.kind === 'avatar' && item.avatar != null) live.add(item.avatar);
         if (item.kind === 'avatar' || item.kind === 'circle' || item.kind === 'ring') {
-          animating.add(item.id);
+          animating.add(item.entranceKey ?? item.id);
         }
       }
       for (const uri of [...venue.avatarCache.keys()]) {
@@ -3706,19 +3720,16 @@ const ATLAS_WIDTH = 2048;
       return `${minutes}:${String(seconds).padStart(2, '0')}`;
     }
 
-    function applyReplayFrame(force) {
+    function applyReplayFrame(force, resetEntrance = false) {
       if (!player.frames.length || player.meta == null) return;
       const index = frameIndexAt(player.frames, player.cursor);
       if (!force && index === player.index) return;
-      // 顺序前进一帧就是"接着播"，其余情况（拖动、跳转、回退）都算跳帧。
-      const stepped = index === player.index + 1;
       player.index = index;
       const frame = player.frames[index];
       player.roster = rosterAt(player.frames, index);
-      // 只有跳帧才重放入场动画：拖动进度条之后画面该重新入座一次。
-      // 顺序播放不能清——回放是 100ms 一帧，每帧都清会让所有座位持续重播
-      // 420ms 的入场缩放，桌面一路脉动，`entranceRunning()` 也恒为真、rAF 不落 idle。
-      if (!stepped) venue.bornAt.clear();
+      // 只有显式的跳转（拖动进度条、进入另一条录制）才重放入场动画。
+      // 顺序播放不能按 index 增量猜：50ms 帧配 2 倍速时一次会跨四帧，仍属顺序播放。
+      if (resetEntrance) venue.bornAt.clear();
       // `created_at` 给 0：锚点是这一局的开局时刻，于是"已经过"正好等于游标。
       applyGames(
         [{
@@ -3844,7 +3855,7 @@ const ATLAS_WIDTH = 2048;
       view.replayFailure = null;
       await loadReplayList(request);
       if (request !== replayRequestSeq) return;
-      applyReplayFrame(true);
+      applyReplayFrame(true, true);
       player.playing = true;
       startReplayClock();
       // 地址栏跟到这一条：观战页的既有约定是"屏幕上的地址就是这一屏的链接"，
@@ -4055,7 +4066,7 @@ const ATLAS_WIDTH = 2048;
     function seekTo(ms) {
       if (player.id == null) return;
       player.cursor = Number(ms) || 0;
-      applyReplayFrame(false);
+      applyReplayFrame(false, true);
       updateReplayBar();
     }
 

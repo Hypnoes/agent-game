@@ -758,6 +758,39 @@ fn check_path_data(value: &str) -> Result<(), ProfileError> {
             return Err(Parser::reject(format!("path 的 d 含非法字符 {ch:?}")));
         }
     }
+    // `d` 里的每个数字也走与坐标属性相同的有限绝对值上限。只查字符集会让
+    // `M999999999 1` 溜进去；命令后的数可以紧挨正负号，也可以以点开头。
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'+') {
+            let start = index;
+            if matches!(byte, b'-' | b'+') {
+                index += 1;
+            }
+            let mut digits = 0;
+            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                index += 1;
+                digits += 1;
+            }
+            if bytes.get(index) == Some(&b'.') {
+                index += 1;
+                while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                    index += 1;
+                    digits += 1;
+                }
+            }
+            if digits == 0 || number_value(&value[start..index]).is_none() {
+                return Err(Parser::reject(format!(
+                    "path 的 d 数字 {:?} 格式不合法或超出范围",
+                    &value[start..index]
+                )));
+            }
+        } else {
+            index += 1;
+        }
+    }
     Ok(())
 }
 
@@ -869,7 +902,15 @@ mod tests {
             "A\u{FFF9}lice",
             "A\u{3164}lice",
             "A\u{115F}lice",
+            "A\u{1160}lice",
+            "A\u{2060}lice",
+            "A\u{2065}lice",
+            "A\u{206F}lice",
             "A\u{FFA0}lice",
+            "A\u{FFF0}lice",
+            "A\u{FFF8}lice",
+            "A\u{E0000}lice",
+            "A\u{E0FFF}lice",
         ] {
             assert!(Nickname::parse(raw).is_err(), "{raw:?} 不该被接受");
         }
@@ -961,6 +1002,28 @@ mod tests {
             MAX_COORDINATE + 1.0
         );
         assert!(avatar(&wide).is_err(), "{wide}");
+        // path 的 d 也逐个数字解析，不允许只靠字符白名单绕过坐标上限。
+        let path_at_limit =
+            format!(r#"<svg viewBox="0 0 1 1"><path d="M{MAX_COORDINATE} 0 L0 0"/></svg>"#);
+        assert!(avatar(&path_at_limit).is_ok(), "{path_at_limit}");
+        let path_negative_at_limit =
+            format!(r#"<svg viewBox="0 0 1 1"><path d="M-{MAX_COORDINATE} 0 L0 0"/></svg>"#);
+        assert!(
+            avatar(&path_negative_at_limit).is_ok(),
+            "{path_negative_at_limit}"
+        );
+        for path in [
+            format!(
+                r#"<svg viewBox="0 0 1 1"><path d="M{} 0 L0 0"/></svg>"#,
+                MAX_COORDINATE + 1.0
+            ),
+            format!(
+                r#"<svg viewBox="0 0 1 1"><path d="M1 0L0 -{}"/></svg>"#,
+                MAX_COORDINATE + 1.0
+            ),
+        ] {
+            assert!(avatar(&path).is_err(), "{path}");
+        }
     }
 
     /// 同形不同码的昵称必须被挡住一半。
@@ -985,6 +1048,7 @@ mod tests {
             "a\u{093E}",
             "a\u{FE0F}",
             "a\u{1E000}",
+            "a\u{20DD}",
         ] {
             let error = Nickname::parse(decomposed)
                 .expect_err(&format!("组合标记必须拒绝: {decomposed:?}"));
@@ -1053,6 +1117,15 @@ mod tests {
             "</g>".repeat(MAX_AVATAR_DEPTH - 1)
         );
         assert!(avatar(&depth_at_limit).is_ok(), "正好等于层数上限应当接受");
+        let depth_over_limit = format!(
+            r#"<svg viewBox="0 0 8 8">{}{}</svg>"#,
+            "<g>".repeat(MAX_AVATAR_DEPTH),
+            "</g>".repeat(MAX_AVATAR_DEPTH)
+        );
+        assert!(
+            avatar(&depth_over_limit).is_err(),
+            "根元素加 {MAX_AVATAR_DEPTH} 层 <g> 恰好越界，必须拒绝"
+        );
     }
 
     #[test]

@@ -1013,8 +1013,12 @@ mod admit_tests {
             .unwrap();
 
         let keys = seen.lock().unwrap().last().cloned().unwrap_or_default();
-        assert!(!keys.contains(&"nickname".to_owned()), "{keys:?}");
-        assert!(!keys.contains(&"avatar_svg".to_owned()), "{keys:?}");
+        for key in agent_game_server_infra::profile::PROFILE_KEYS {
+            assert!(
+                !keys.iter().any(|seen| seen == key),
+                "名片字段 {key} 不该进引擎: {keys:?}"
+            );
+        }
         assert!(
             keys.contains(&"player_name".to_owned()),
             "框架要把昵称填进 player_name：{keys:?}"

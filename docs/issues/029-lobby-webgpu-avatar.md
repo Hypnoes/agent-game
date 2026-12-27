@@ -21,8 +21,9 @@ Agent 自行填写，同名玩家在屏幕上无法区分。等待中的桌子�
    glTF 或贴图文件；牌桌、座位与装饰几何由页面代码生成。
 2. 多人游戏的 `join`（REST 与 MCP）要求 `nickname` 与 `avatar_svg`；缺任一项时在等待
    之前拒绝并点名字段。头像由服务端按白名单重建成规范化 SVG。
-3. 昵称在同一张桌上唯一：并发同名入场只有一人落座；带已认 token 的重连沿用原昵称，
-   可以换头像，改名被拒。观战信封的 `roster` 按入场顺序与引擎 `players` 对应，
+3. 昵称在同一张桌上唯一：并发同名入场只有一人落座；带已认 `player_token`（经引擎
+   `find_player_by_token` 命中本桌已有座位）的重连沿用原昵称，可以换头像，改名被拒。
+   观战信封的 `roster` 按入场顺序与引擎 `players` 对应，
    `capacity` 给出座位数，页面据此画出空位。
 4. 引擎只从框架接收 `player_name`；座位卡、头像与容量由框架保存并下发。观战页保持
    只读，页面上的操作不发起写请求。
@@ -59,7 +60,7 @@ Agent 自行填写，同名玩家在屏幕上无法区分。等待中的桌子�
 规范化结果是比较、存储与下发的唯一昵称：重名判断、`player_name` 比较与 `roster`
 都使用 `trim()` 后的值。`profile.rs` 的单元测试覆盖边界：恰好 24 个字符通过、25 个
 拒绝（`a_nickname_of_exactly_the_limit_is_accepted_and_one_more_is_not`）；24 个汉字
-按字符而非字节计数（`a_nickname_counts_characters_not_bytes`）；空串、空格、制表符、
+按字符计数（`a_nickname_counts_characters_not_bytes`）；空串、空格、制表符、
 换行与全角空格被拒（`blank_nicknames_are_rejected`）；Format、`Default_Ignorable_Code_Point`
 与控制字符被拒（`invisible_and_control_characters_are_rejected`）；Mn / Mc / Me 与
 异体选择符被拒而预组合字符通过（`combining_marks_are_rejected_so_lookalikes_cannot_coexist`）。
@@ -76,7 +77,8 @@ Agent 自行填写，同名玩家在屏幕上无法区分。等待中的桌子�
   根元素只接受 `xmlns`、`viewBox`、`fill`、`stroke`。`on*`、`href`、`xlink:*`、
   `style`、`class`、`id` 与白名单之外的属性一律拒绝；重复属性与不匹配的标签同样拒绝。
 - 属性值必须由引号包围，并满足各自语法：数字（绝对值不超过 100000）、`#rgb` /
-  `#rrggbb` / `#rrggbbaa` 或 `none`、路径命令字符集、点列、`translate` / `scale` /
+  `#rrggbb` / `#rrggbbaa` 或 `none`、路径命令字符集与 `d` 中逐个解析的数字（同受
+  绝对值上限）、点列、`translate` / `scale` /
   `rotate` 三种 `transform`（前两者取 1–2 个参数，`rotate` 只取 1 或 3 个）。数字列
   中出现任何非数字 token 时整条拒绝。属性值正文里
   出现 `"`、`'`、`<`、`&` 或控制字符（制表符除外）时整条拒绝；这同时阻止单引号值里
@@ -105,7 +107,10 @@ Agent 自行填写，同名玩家在屏幕上无法区分。等待中的桌子�
 `admit` 用 `player_token` 经 `engine.find_player_by_token(token)` 判断重连：
 
 - 重连：`roster[index]` 已有卡时，昵称必须与该卡相同，头像可以更换；`record_card` 对
-  同昵称的卡就地替换。昵称不同，或该下标上没有卡时，以「重连必须沿用原昵称」拒绝。
+  同昵称的卡就地替换。昵称不同时以「重连必须沿用原昵称: …」拒绝；该下标上没有座位卡时
+  以「重连必须沿用原昵称: 座位 N 上没有座位卡（本次传入 …）」拒绝，明确说明缺卡、
+  无从核对。后一分支正常路径不可达，是防止绕过 `act` 记卡导致 `roster` 与 `players`
+  错位的防线。
 - 非重连：`card_taken(nickname)` 为真时以「昵称已被占用: <昵称>」拒绝；否则在引擎
   成功返回后追加新卡。
 
@@ -125,8 +130,8 @@ Agent 自行填写，同名玩家在屏幕上无法区分。等待中的桌子�
 
 `admit` 校验完成后按 `profile::PROFILE_KEYS` 从动作参数中移除 `nickname` 与
 `avatar_svg`，再写入 `player_name`（值为规范化昵称）。引擎看到的名字字段只有
-`player_name`；SVG 只经过 `PlayerCard` → `Session.roster` → 观战信封。显式
-`player_name` 的规则如下：
+`player_name`；SVG 只保存在 `PlayerCard` → `Session.roster` → 实时观战信封与录制帧
+的 `roster` 中。显式 `player_name` 的规则如下：
 
 - 省略与 `null` 同义，由框架填入规范化昵称；
 - 字符串必须等于规范化昵称（`nickname: " Alice "` 与 `player_name: "Alice"` 通过）；
@@ -154,9 +159,11 @@ MCP 工具 schema 同步声明 `minimum` 与 `maximum`。观战页对容量驱�
 `verify-admin-ui.js` 断言 `capacity: 1_000_000` 的 `slotCount` 与 `seatLayout` 长度
 都为 32，而 `capacity: 32` 不标记超限。
 
-页面计算席位数的来源有三项：引擎自报的 `capacity`、引擎 `state` 中的座位数、座位卡数，
-取其中最大值（`requestedSlotCount`）。`capacity` 为 `null` 或 0 时该项按 0 计，单人
-对局不画座位。等待中的桌子因此能按 `capacity` 画出空位。
+页面计算席位数的来源有三项：`seatsOf(state).length`（即 `state.players.length`）、
+`game.capacity` 的正数值、`rosterOf(game).length`，取其中最大值（`requestedSlotCount`）。
+`capacity` 为 `null` 或缺省时该项按 0 计。单人对局没有 `players`、`capacity` 为
+`null` 且 `roster` 为空，三项均为 0，因此不画座位。等待中的桌子因此能按 `capacity`
+画出空位。
 
 ### 录制里的座位卡
 
@@ -183,7 +190,8 @@ MCP 工具 schema 同步声明 `minimum` 与 `maximum`。观战页对容量驱�
   思考时长；有正筹码的座位另画 `chips:seat:<index>` 筹码堆（最多 5 层），有骰子的
   座位画 `cup:seat:<index>` 骰盅；副行 `seatSubline` 给出筹码、下注、手牌张数或骰子
   颗数与最近动作；手牌用
-  `card:hand:<rank><suit>`、骰面用 `die:<face>` 画在座位内侧，遮挡时用 `card:back`
+  `card:hand:<rank><suit>`、骰面用 `die:<face>` 画在座位内侧（中心比座位向内
+  `66*slot.scale`，避开昵称牌底边与头像），遮挡时用 `card:back`
   画牌背。空位画虚线圈与「等待入场」。
 - 桌面公共区取自 `state`：`state.board` 画 `card:board:<rank><suit>` 与未发的
   `board-slot`；`state.pot` 与 `state.pots` 画底池与边池拆分；`state.current_call`
@@ -210,7 +218,9 @@ MCP 工具 schema 同步声明 `minimum` 与 `maximum`。观战页对容量驱�
 
 `bakeAtlas(items)` 把需要贴图的场景项画进一张离屏画布（`venue.atlas.canvas`），并
 记录每个 `item` 的矩形（`venue.atlas.rects`）。相同 `id` 只烘一次；头像由
-`paintAvatar` 裁成透明圆章。`venue.atlasKey` 是 `items` 的 `id` 串，key 改变才重烘；
+`paintAvatar` 裁成透明圆章。`loadAvatar` 先把 SVG `<img>` 画进 128×128 离屏 canvas 再
+`createImageBitmap(canvas)`，避免 Chromium 对 SVG 直接传 resize 参数时得到全透明位图。
+`venue.atlasKey` 是 `items` 的 `id` 串，key 改变才重烘；
 `venue.atlas` 是最近一次烘焙结果，两条路径共用这一份对象。文字项宽度上限为
 `ATLAS_WIDTH - 4 = 2044`，`fillText` 同时带 `maxWidth`；300 字叫数留言也不会让矩形
 越出 2048 宽的图集。
@@ -223,8 +233,10 @@ MCP 工具 schema 同步声明 `minimum` 与 `maximum`。观战页对容量驱�
   `stroke` 画地面网格；线段只出现在 Canvas2D 路径。
 
 `paintScene` 每次调用 `pruneAvatarCache(scene)`，按当前场景保留仍被引用的
-`venue.avatarCache` 项与 `venue.bornAt` 项，其余删除。`venue.bornAt` 的键含整段头像
-SVG，换头像后旧键会随回收删除。
+`venue.avatarCache` 项与 `venue.bornAt` 项，其余删除。入场时刻的键固定为
+`seat:<index>:<scale>`（avatar、首字母章与 ring 共用），行动者或弃牌状态变化不会因
+ring 的显示 id 改变而重播入场。只有显式 `seekTo` 与 `enterReplay` 调用
+`applyReplayFrame(..., true)` 清空 `bornAt`；顺序 `stepReplay` 即使倍速跨过四帧也不清。
 
 后端选择与降级：`startGpu` 的整个函数体包在一层 `try/catch` 里，`navigator.gpu`
 缺失、适配器或设备为 `null`、`configure`、管线创建与 `popErrorScope` 抛错都返回
@@ -278,6 +290,14 @@ SVG，换头像后旧键会随回收删除。
 `the_spectator_page_never_writes` 与 `verify-admin-ui.js` 第 20 节约束这一点；只读
 断言按带引号的 HTTP 方法字面量匹配。
 
+### 收尾边界与调用方裁决
+
+CI 收尾只允许补测试、精确既有断言、修复 Clippy 告警与登记真正等价的变异体，不改变
+产品行为。另有四项由规范澄清明确纳入 #34 实现范围的边界加固：昵称拒绝
+Format / Default_Ignorable / 组合标记；大话骰 `player_count` 2–16；观战页 32 席显示
+上限；公共牌与手牌分用图集 id。文档同步修订（含 README 架构图补上既有的
+`TexasHoldemEngine`）也获准进行。这些不属于 CI 收尾的产品行为改动。
+
 ## 验收
 
 - 舞台：`buildScene` 输出椭圆桌面、均分座位（头像章或首字母章、昵称牌、有正筹码时的筹码堆、有骰子时的骰盅、筹码/下注/手牌/骰子数量副行、手牌或骰面）、空位与「等待入场」、按 `state` 的公共区（含最近开盅结果与判定）与朝行动者缓动的镜头。`verify-admin-ui.js` 第 4–8、13、17、37、39 节断言，1–8 个座位推近后均完整在画面内。
@@ -287,7 +307,7 @@ SVG，换头像后旧键会随回收删除。
 - 头像：脚本、事件属性、外链、实体与白名单之外的构造被拒，规范化幂等，4096 字节 / 200 节点 / 8 层上限生效（`profile.rs` 用例与 `a_hostile_avatar_is_refused_at_the_door`）。
 - 昵称与座位卡：长度 24 字符上限、按字符计数、`trim()`、纯空白视同未提供 nickname（按缺字段返回 400 并点名 `nickname`）、中间仅半角空格、控制字符与 Format / 完整 `Default_Ignorable_Code_Point` / Mn–Mc–Me 被拒；同名唯一、并发同名仅一人落座、重连沿用原昵称且可换头像、`roster[n]` 与 `players[n]` 同序；`player_name` 的显式 `null`、等于规范化昵称与冲突三类边界（见「昵称」「昵称唯一、重连与并发」「`player_name`」的用例）。
 - 容量与录制：大话骰 `player_count` 2–16、德州扑克 2–8，schema 声明上下界；`capacity` 随 Admin 条目与录制 `meta` 下发，单人局为 `null`；观战页超过 `VENUE_MAX_SLOTS = 32` 截断并在图例提示；帧只在 `roster` 变化时写，读取方从当前帧向前查找，无帧时回退引擎名与首字母（见「座位数、容量与显示上限」「录制里的座位卡」的用例）。
-- 只读：页面只使用 `/api/v1/admin/games`、`/api/v1/admin/ws`、`/api/v1/admin/replays` 三个接口字面量；`the_spectator_page_never_writes` 与第 20 节约束。昵称只进入画布文本项，由 `the_venue_never_puts_a_nickname_into_markup` 与第 11 节约束。
+- 只读：页面只使用 `/api/v1/admin/games`、`/api/v1/admin/ws`、`/api/v1/admin/replays` 三个接口字面量；`the_spectator_page_never_writes` 与第 20 节约束。座位名牌由画布文本项承载；进入 HTML 的昵称一律经 `esc` 转义，由 `the_venue_never_puts_a_nickname_into_markup` 与第 11/13 节约束。
 
 ## 实现落点
 
@@ -323,10 +343,31 @@ SVG，换头像后旧键会随回收删除。
 验证环境：Rust 1.100.1。
 
 - `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`：通过。
-- `cargo test --workspace`：805 passed，0 failed，1 ignored。
-- `node tools/verify-admin-ui.js`：456 条断言全部通过（`ALL PASS`）。
+- `cargo test --workspace`：807 passed，0 failed，1 ignored（唯一 ignored 是
+  `crates/agent-game-domain/src/lib.rs:21` 的既有 `ignore` rustdoc 示例，非能力验收）。
+- `node tools/verify-admin-ui.js`：465 条断言全部通过（`ALL PASS`）。
 - `play_liars_dice` 示例的每个 `join` 已改用 `nickname` 与 `avatar_svg`；对本地真实
   MCP 服务运行 3 人整局，113 次调用，约 75 秒，退出码 0。
+- `http_contract::the_state_action_reads_as_a_snapshot_not_as_a_fresh_guess` 的随机
+  假失败：仅在直接命中（文案为「猜对」）时最多重开 5 局，仍保留 `state` 与 `guess`
+  的快照断言；仅测试改动。
+- 入口级 `PROFILE_KEYS` 过滤由 `rest_profile_keys_never_reach_validate_conflict_or_engine`
+  与 `mcp_profile_keys_stay_out_before_new_matching_conflict_and_engine` 用自定义探针引擎/
+  校验器覆盖：REST 新建、REST join 的校验与 `setup_conflict`、MCP 新建与已有会话、
+  两位不同名片玩家同桌；记录的 `CreateParams`、冲突参数与动作参数均不含任何名片字段。
+- `the_coordinate_ceiling_has_two_sides` 覆盖 `path d` 的 100000 两侧与负数；昵称用例
+  加入真正的 Me 样例 U+20DD，以及 U+1160 / U+2065 / U+FFF0..FFF8 / U+E0000 等
+  仅靠 `FORBIDDEN_INVISIBLE` 拦截的字符边界。
+
+### 真实浏览器端到端截图
+
+2026-12-27 在本机 Windows Edge 159 的独立临时 profile 中实际操作：启动真实服务，用 REST
+开 3 人大话骰并完成两次叫数与一次开盅，再开 3 人德州扑克；在 1600×1100 浏览器窗口打开
+`/admin`，用 DevTools 读取页面图例并截图。WebGPU 路径图例为「渲染 WebGPU」，舞台的
+头像章、昵称牌、骰盅/手牌、筹码堆、公共牌空槽、底池与开盅结果均可见；`--disable-gpu`
+的同一 URL 由「渲染 Canvas2D」完整绘制。该检查发现并修复了两个 Node 桩未覆盖的问题：
+Chromium 对 SVG `<img>` 直接 `createImageBitmap({resize...})` 得到全透明头像（改为先画
+离屏 canvas），以及上方座位的手牌压住昵称牌与副行（手牌内移 `66*slot.scale` 并补断言）。
 
 ### 变异测试
 

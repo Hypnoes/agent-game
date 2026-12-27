@@ -16,6 +16,8 @@
 // 管不到它。测试里 unwrap 就是"断言这里必须成功"。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 /// 入场必须带的名片：昵称 + 头像。
 ///
 /// 校验住在框架层（`GameManager::act`），REST 与 MCP 共用同一份，所以这里的每个
@@ -41,7 +43,10 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
-        let state = AppState::with_defaults(ADMIN.to_owned());
+        Self::start_with_state(AppState::with_defaults(ADMIN.to_owned())).await
+    }
+
+    async fn start_with_state(state: AppState) -> Self {
         let app = create_app(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -240,6 +245,63 @@ fn parse_first_message(text: &str) -> Option<Value> {
 // ═══════════════════════════════════════════
 // 握手与工具面
 // ═══════════════════════════════════════════
+
+/// MCP 的新建、复用与已有会话 join 各有一条 PROFILE_KEYS 过滤：
+/// 第一条 join 走新建/复用与校验 + conflict，第二条换一张名片必须仍复用
+/// 同一张等待桌；记录实际参数的探针让删掉任意一条过滤都会红。
+#[tokio::test]
+async fn mcp_profile_keys_stay_out_before_new_matching_conflict_and_engine() {
+    let (registry, log) = support::profile_probe_registry();
+    let state = AppState::new(
+        registry,
+        agent_game_server_core::Config::default(),
+        ADMIN.to_owned(),
+    );
+    let server = Server::start_with_state(state).await;
+    let session = server.handshake().await;
+    let second_avatar =
+        r##"<svg viewBox="0 0 8 8"><rect width="3" height="3" fill="#eaf"/></svg>"##;
+    for (nickname, avatar) in [("Alice", AVATAR), ("Bob", second_avatar)] {
+        let (error, text) = server
+            .call(
+                &session,
+                "liars_dice_join",
+                Value::Object(support::profile_params(nickname, avatar)),
+            )
+            .await;
+        assert!(!error, "{nickname} 的 MCP join 失败: {text}");
+        assert_eq!(
+            server.state.manager.len(),
+            1,
+            "不同名片字段只属于入场动作，两位玩家必须同坐一张等待桌"
+        );
+    }
+    // 前两次走的是"缓存/大厅新建或复用"分支；显式指定已有会话才会走到
+    // MCP 的 setup_conflict 那条入口。
+    let sid = server.state.manager.session_ids()[0].clone();
+    let mut existing = support::profile_params("Carol", second_avatar);
+    existing.insert("session_id".to_owned(), Value::from(sid));
+    existing.insert("player_token".to_owned(), Value::from("probe-token"));
+    let (error, text) = server
+        .call(&session, "liars_dice_join", Value::Object(existing))
+        .await;
+    assert!(!error, "指定已有会话的 MCP join 失败: {text}");
+    assert_eq!(server.state.manager.len(), 1);
+    {
+        let log = log.lock().unwrap();
+        support::assert_profile_free(&log.created, "MCP 新建的引擎工厂");
+        support::assert_profile_free(&log.conflicts, "MCP 已有会话的 setup_conflict");
+        support::assert_profile_free(&log.actions, "MCP join 到达引擎的动作参数");
+        assert!(
+            log.actions
+                .iter()
+                .any(|keys| keys.iter().any(|key| key == "player_name")),
+            "框架要把昵称填进 player_name：{:?}",
+            log.actions
+        );
+    }
+    support::assert_profile_free(&support::take_validator_seen(), "MCP 的 validate_create");
+}
 
 #[tokio::test]
 async fn initialize_returns_a_session_id_without_redirecting() {

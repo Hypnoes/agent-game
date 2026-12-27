@@ -597,8 +597,25 @@ const poker = {
 const pokerScene = api.buildScene(poker);
 const pokerIds = idsOf(pokerScene);
 const pokerTexts = textsOf(pokerScene);
+const handPlateOverlap = (scene) => {
+  const plates = scene.items.filter((item) => item.kind === "rect" && item.id.startsWith("plate:"));
+  const hands = scene.items.filter((item) =>
+    item.kind === "die"
+    || (item.kind === "card" && (item.id.startsWith("card:hand:") || item.id === "card:back")));
+  let overlaps = 0;
+  for (const hand of hands) {
+    const w = hand.w ?? hand.r * 2;
+    const h = hand.h ?? hand.r * 2;
+    for (const plate of plates) {
+      if (Math.abs(hand.x - plate.x) < (w + plate.w) / 2 - 0.01
+        && Math.abs(hand.y - plate.y) < (h + plate.h) / 2 - 0.01) overlaps += 1;
+    }
+  }
+  return overlaps;
+};
 
 check("大厅摆出三个座位", pokerScene.slots === 3 && pokerScene.seats.length === 3, `${pokerScene.slots}/${pokerScene.seats.length}`);
+check("手牌不压住昵称牌与副行", handPlateOverlap(pokerScene) === 0, String(handPlateOverlap(pokerScene)));
 check("公共牌画成牌面", pokerIds.includes("card:board:A♠") && pokerIds.includes("card:board:K♥"), pokerIds.join(","));
 check("没发的公共牌补成空槽", countId(pokerScene, "board-slot") === 2, String(countId(pokerScene, "board-slot")));
 // 边池拆分的文案（`主池 30 · 边池 1 4`）也要守住：只写总数，观战方看不出池子里
@@ -741,6 +758,7 @@ const dice = {
 const diceScene = api.buildScene(dice);
 const diceIds = idsOf(diceScene);
 const diceTexts = textsOf(diceScene);
+check("骰面不压住昵称牌与副行", handPlateOverlap(diceScene) === 0, String(handPlateOverlap(diceScene)));
 check("骰面画成点数", diceIds.filter((id) => id.startsWith("die:")).length === 6, diceIds.join(","));
 const diceCups = diceScene.items.filter((item) => item.kind === "cup" && item.id.startsWith("cup:seat:"));
 check(
@@ -1340,6 +1358,8 @@ for (const forbidden of [
   "\"POST\"",
   "'PUT'",
   "\"PUT\"",
+  "'PATCH'",
+  "\"PATCH\"",
   "'DELETE'",
   "\"DELETE\"",
   "method:",
@@ -1781,6 +1801,107 @@ check("播放时按钮写「暂停」", elements.get("replay-toggle").textConten
 driving.player.frames = [];
 driving.updateReplayBar();
 check("没有帧时收起控制条", elements.get("replay-bar").hidden === true);
+
+// ── 27b. 顺序回放不能因倍速跨帧、行动者切换而反复重播入场动画 ──
+async function checkReplayAnimation() {
+  const animState = (turn) => ({
+    phase: "bidding",
+    players: ["A", "B", "C"],
+    alive: [true, true, true],
+    dice_per_player: 3,
+    all_dice: [[1, 2, 3], [1, 2, 3], [1, 2, 3]],
+    current_turn: turn,
+    current_call: null,
+    call_history: [],
+  });
+  const animPage = makeApi("");
+  animPage.player.id = "anim10001";
+  animPage.player.meta = {
+    session_id: "anim10001",
+    started_at_unix_ms: 1_700_000_000_000,
+    game_type: "dice",
+    display_name: "Dice",
+    capacity: 3,
+  };
+  animPage.player.frames = [0, 100, 200, 300].map((t, index) => ({
+    t,
+    seq: index + 1,
+    state: animState(index % 3),
+  }));
+  animPage.player.cursor = 0;
+  animPage.player.index = -1;
+  animPage.player.speed = 1;
+  animPage.player.playing = true;
+  animPage.applyReplayFrame(true, true);
+  for (let i = 0; i < 30 && animPage.venue.bornAt.size === 0; i += 1) await flush();
+  const born100 = new Map(animPage.venue.bornAt);
+  const rings100 = animPage.venue.scene.items.filter((item) => item.kind === "ring").map((item) => item.id).join("|");
+  animPage.stepReplay();
+  for (let i = 0; i < 10; i += 1) await flush();
+  const rings100After = animPage.venue.scene.items.filter((item) => item.kind === "ring").map((item) => item.id).join("|");
+  check(
+    "100ms 帧 1 倍速：行动者变化但入场起点不重置",
+    animPage.player.index === 1 && rings100 !== rings100After
+      && animPage.venue.bornAt.size === born100.size
+      && [...born100].every(([key, born]) => animPage.venue.bornAt.get(key) === born),
+    `${animPage.player.index} / ${rings100} → ${rings100After} / born=${[...animPage.venue.bornAt].slice(0, 3).join(",")}`,
+  );
+
+  animPage.player.frames = [0, 50, 100, 150, 200].map((t, index) => ({
+    t,
+    seq: index + 1,
+    state: animState(index % 3),
+  }));
+  animPage.player.cursor = 0;
+  animPage.player.index = -1;
+  animPage.player.speed = 2;
+  animPage.player.playing = true;
+  animPage.applyReplayFrame(true, true);
+  for (let i = 0; i < 30 && animPage.venue.bornAt.size === 0; i += 1) await flush();
+  const born50 = new Map(animPage.venue.bornAt);
+  const rings50 = animPage.venue.scene.items.filter((item) => item.kind === "ring").map((item) => item.id).join("|");
+  animPage.stepReplay();
+  for (let i = 0; i < 10; i += 1) await flush();
+  const rings50After = animPage.venue.scene.items.filter((item) => item.kind === "ring").map((item) => item.id).join("|");
+  check(
+    "50ms 帧 2 倍速跨四帧仍不重置入场起点",
+    animPage.player.index === 4 && rings50 !== rings50After
+      && animPage.venue.bornAt.size === born50.size
+      && [...born50].every(([key, born]) => animPage.venue.bornAt.get(key) === born),
+    `${animPage.player.index} / ${rings50} → ${rings50After} / born=${[...animPage.venue.bornAt].slice(0, 3).join(",")}`,
+  );
+
+  animPage.venue.bornAt.set("sentinel-seek", 0);
+  animPage.seekTo(100);
+  for (let i = 0; i < 20; i += 1) await flush();
+  check(
+    "seekTo 显式清掉旧入场时刻并重放入场",
+    !animPage.venue.bornAt.has("sentinel-seek") && animPage.player.index === 2
+      && animPage.venue.bornAt.size > 0,
+    `${animPage.player.index} / born=${[...animPage.venue.bornAt.keys()].slice(0, 4).join(",")}`,
+  );
+
+  const animEnterPage = makeApi("", undefined, (url) => {
+    if (url.endsWith("/api/v1/admin/replays/animenter1")) {
+      return {
+        meta: animPage.player.meta,
+        frames: animPage.player.frames,
+      };
+    }
+    if (url.endsWith("/api/v1/admin/replays")) return { recording: true, replays: [] };
+    return undefined;
+  });
+  animEnterPage.player.id = "animenter1";
+  animEnterPage.venue.bornAt.set("sentinel-enter", 0);
+  await animEnterPage.enterReplay("animenter1");
+  for (let i = 0; i < 30 && animEnterPage.venue.bornAt.size === 0; i += 1) await flush();
+  check(
+    "enterReplay 清掉旧入场时刻并重新入场",
+    !animEnterPage.venue.bornAt.has("sentinel-enter") && animEnterPage.venue.bornAt.size > 0
+      && animEnterPage.player.index === 0,
+    `${animEnterPage.player.index} / born=${[...animEnterPage.venue.bornAt.keys()].slice(0, 4).join(",")}`,
+  );
+}
 
 // ── 28. 进度条：拖动真的换帧，且控件显示当前游标 ──
 //
@@ -2322,7 +2443,16 @@ function flush() {
 
   // Canvas2D 路径：与 WebGPU 一样先烘图集；`paintScene` 等位图加载完成后
   // 再用同一份图集画主画布。
-  const avatarCpu = makeApi("", undefined, undefined, { image: "ok", bitmap: { sentinel: "cpu" } });
+  const avatarCpuBitmap = { sentinel: "cpu" };
+  const avatarBitmapSources = [];
+  const avatarCpu = makeApi("", undefined, undefined, {
+    image: "ok",
+    bitmap: avatarCpuBitmap,
+    createImageBitmap: async (source) => {
+      avatarBitmapSources.push(source);
+      return avatarCpuBitmap;
+    },
+  });
   await avatarCpu.paintScene(avatarCpu.buildScene(avatarGame));
   const avatarCtx = avatarCpu.venue.ctx2d;
   const avatarAtlas = avatarCpu.venue.atlas;
@@ -2344,6 +2474,13 @@ function flush() {
     `${cpuAtlasDrawn.length} 次 atlas drawImage`,
   );
   check("成功位图进入头像缓存（CPU）", avatarCpu.venue.avatarCache.get(avatarKey) === avatarCpu.bitmap);
+  check(
+    "头像先画进 128×128 canvas 再转位图",
+    avatarBitmapSources.length >= 1 && avatarBitmapSources.every((source) =>
+      source != null && typeof source.getContext === "function"
+      && source.width === 128 && source.height === 128),
+    avatarBitmapSources.map((source) => `${source?.width}x${source?.height}`).join(","),
+  );
 
   // 头像字符串合法但位图解码失败：仍是暗色空章会丢失身份。此时应退回昵称首字母。
   const avatarDecodeFail = makeApi("");
@@ -2375,7 +2512,7 @@ function flush() {
   await avatarCpu.paintScene(nextScene);
   const animIds = new Set(
     nextScene.items.filter((item) => item.kind === "avatar" || item.kind === "circle" || item.kind === "ring")
-      .map((item) => item.id),
+      .map((item) => item.entranceKey ?? item.id),
   );
   const staleBorn = [...avatarCpu.venue.bornAt.keys()].filter((id) => !animIds.has(id));
   check("入场时刻只保留当前场景用到的项", staleBorn.length === 0, staleBorn.slice(0, 3).join(" | "));
@@ -3342,6 +3479,7 @@ function flush() {
     );
   }
 
+  await checkReplayAnimation();
   await checkLongCallAtlas();
   console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURES`);
   process.exit(failures === 0 ? 0 : 1);
