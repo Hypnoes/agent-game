@@ -191,9 +191,11 @@ mod tests {
             .iter()
             .find(|tool| tool.name == "liars_dice_join")
             .unwrap();
+        // 入场只认 `nickname` + `avatar_svg`：引擎的 `player_name` 由框架从
+        // 昵称填进去，一个名字只有一份真相。
         assert_eq!(
             join.input_schema.get("required").unwrap(),
-            &serde_json::json!(["player_name"])
+            &serde_json::json!(["nickname", "avatar_svg"])
         );
     }
 

@@ -81,6 +81,13 @@ impl GameManager {
         // 把创建参数改成整体透传之后它立刻现形。
         setup.raw.remove("player_name");
 
+        // 名片（昵称 + 头像）同理：它是**入场动作**的参数。留在 `setup` 里，
+        // 第二个人换个昵称就会被判成"参数不兼容"，于是各开一桌——而两个想坐
+        // 同一桌的人本来就该昵称不同。
+        for key in agent_game_server_infra::profile::PROFILE_KEYS {
+            setup.raw.remove(key);
+        }
+
         // 带 seed 的管理建桌必须新建对局：等待桌的 seed 已经确定，复用会把
         // 管理员指定的 seed 静默丢掉，admin_view 就会展示另一局的种子。
         // `seed: null` 等价于没给 seed，不参与匹配。

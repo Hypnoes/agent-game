@@ -310,6 +310,36 @@ fn every_history_entry_has_the_full_json_shape() {
     }
 }
 
+/// 叫数记录的 `bidder` 必须是被记录下来的那个玩家，不是固定的 0 号座位。
+///
+/// 之前所有叫数都由 P0 发起，`bidder` 的某个参数臂即使换成 `Some(0)`
+/// 也没有用例会变红——这条改用非 0 号座位叫数，钉住实际指认。
+#[test]
+fn a_bid_by_a_later_seat_names_that_seat_as_its_bidder() {
+    let (mut engine, tokens) = dice_engine();
+    engine.set_current_turn(1);
+    engine.set_dice(vec![vec![1, 1, 1], vec![2, 2, 2], vec![3, 3, 3]]);
+
+    let mut raw = serde_json::Map::new();
+    raw.insert("player_index".to_owned(), Value::from(1));
+    raw.insert("player_token".to_owned(), Value::String(tokens[1].clone()));
+    raw.insert("quantity".to_owned(), Value::from(1));
+    raw.insert("face".to_owned(), Value::from(2));
+    engine.handle_action("bid", ActionParams::new(raw)).unwrap();
+
+    let history = engine.public_view()["call_history"]
+        .as_array()
+        .expect("call_history 应当是数组")
+        .clone();
+    let bid_entry = history.last().expect("叫数后应当有一条历史记录");
+    assert_eq!(bid_entry["player"], 1);
+    assert_eq!(
+        bid_entry["bidder"], 1,
+        "叫数记录的 bidder 必须是叫数的 P1: {bid_entry}"
+    );
+    assert_eq!(bid_entry["bidder_name"], "P1", "{bid_entry}");
+}
+
 /// `TurnTimeout` 的序列化分支与 `Challenge` 是**两段独立代码**。
 ///
 /// 不能因为"开盅那条对"就认为超时那条也对——它们各自走 `HistoryEvent`

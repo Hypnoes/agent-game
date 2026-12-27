@@ -25,6 +25,7 @@ pub mod config;
 pub mod error;
 pub mod identity;
 pub mod params;
+pub mod profile;
 pub mod prompt;
 pub mod signal;
 pub mod wait;

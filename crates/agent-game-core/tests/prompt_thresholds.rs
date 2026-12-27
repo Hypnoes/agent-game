@@ -220,6 +220,17 @@ fn the_finished_prompt_lets_the_reader_replay_the_final_hand() {
         "判定必须同时给出叫数与实际: {prompt}"
     );
     assert!(prompt.contains("输家 P1"), "{prompt}");
+    // 上面那句在逐轮结算里还会再出现一次；这里单独钉住判定字段本身，
+    // 否则 last_challenge() 返回 None 时仍能被另一处的同一句话蒙混过关。
+    assert!(
+        prompt.contains("开盅判定: P1 开盅；叫 3×2，实际 3 颗 2 → 成立；输家 P1"),
+        "终局判定字段必须指出开盅者、判定与输家: {prompt}"
+    );
+    // 最后事件必须取最近一条有判定的记录（开盅 / 超时），不是最后一条叫数。
+    assert!(
+        prompt.contains("最后事件: P1：开！P0 叫 3×2，实际 3 个 2 → 成立"),
+        "最后事件必须给出最近一轮的开盅记录: {prompt}"
+    );
     // 双方剩余骰子
     assert!(prompt.contains("P0：剩 3 颗骰子"), "{prompt}");
     assert!(
@@ -759,6 +770,13 @@ fn the_state_prompt_does_not_look_like_a_fresh_guess() {
     assert!(
         !after_state.contains(&format!("第 1 次: {wrong} →")),
         "state 不该摆出\"第 N 次\"的猜测口吻: {after_state}"
+    );
+    // 剩余次数必须按 max_attempts - 已猜次数 算，不能是加或除：
+    // 否则 state 会把还能猜的次数报错。
+    let remaining = engine.max_attempts() - 1;
+    assert!(
+        after_state.contains(&format!("剩余 {remaining} 次")),
+        "state 必须报出正确的剩余次数 {remaining}: {after_state}"
     );
     // 但猜测历史本身仍要完整给出——快照不是"什么都不说"。
     assert!(after_state.contains(&wrong.to_string()), "{after_state}");

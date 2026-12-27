@@ -16,6 +16,13 @@
 // 管不到它。测试里 unwrap 就是"断言这里必须成功"。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+/// 入场必须带的名片：昵称 + 头像。
+///
+/// 校验住在框架层（`GameManager::act`），REST 与 MCP 共用同一份，所以这里的每个
+/// `join` 都要带上它们——包括"故意带错参数"的那些用例，否则它们会先被名片挡下来，
+/// 验不到原本要验的那条规则。
+const AVATAR: &str = r##"<svg viewBox="0 0 8 8"><circle cx="4" cy="4" r="3" fill="#0af"/></svg>"##;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -311,7 +318,11 @@ async fn a_multiplayer_game_returns_a_token_per_player() {
     let session = server.handshake().await;
 
     let (error, text) = server
-        .call(&session, "liars_dice_join", json!({"player_name": "Alice"}))
+        .call(
+            &session,
+            "liars_dice_join",
+            json!({"avatar_svg": AVATAR, "nickname": "Alice"}),
+        )
         .await;
     assert!(!error, "{text}");
     assert!(
@@ -376,7 +387,7 @@ async fn the_same_token_returns_to_the_same_game_across_connections() {
         .call(
             &first_session,
             "liars_dice_join",
-            json!({"player_name": "Alice"}),
+            json!({"avatar_svg": AVATAR, "nickname": "Alice"}),
         )
         .await;
     assert!(!error, "{text}");
@@ -388,7 +399,7 @@ async fn the_same_token_returns_to_the_same_game_across_connections() {
         .call(
             &second_session,
             "liars_dice_join",
-            json!({"player_name": "Alice", "player_token": token}),
+            json!({"avatar_svg": AVATAR, "nickname": "Alice", "player_token": token}),
         )
         .await;
     assert!(!error, "{text}");
@@ -514,11 +525,19 @@ async fn a_bad_token_fails_fast_over_mcp() {
 
     // 用真实工具凑一局两人对局
     let (error, alice) = server
-        .call(&session, "liars_dice_join", json!({"player_name": "Alice"}))
+        .call(
+            &session,
+            "liars_dice_join",
+            json!({"avatar_svg": AVATAR, "nickname": "Alice"}),
+        )
         .await;
     assert!(!error, "{alice}");
     let (error, _bob) = server
-        .call(&session, "liars_dice_join", json!({"player_name": "Bob"}))
+        .call(
+            &session,
+            "liars_dice_join",
+            json!({"avatar_svg": AVATAR, "nickname": "Bob"}),
+        )
         .await;
     assert!(!error);
 
@@ -546,12 +565,20 @@ async fn timeout_zero_does_not_block_over_mcp() {
     let session = server.handshake().await;
 
     let (error, alice) = server
-        .call(&session, "liars_dice_join", json!({"player_name": "Alice"}))
+        .call(
+            &session,
+            "liars_dice_join",
+            json!({"avatar_svg": AVATAR, "nickname": "Alice"}),
+        )
         .await;
     assert!(!error, "{alice}");
     let token = extract_token(&alice).unwrap();
     let (error, _bob) = server
-        .call(&session, "liars_dice_join", json!({"player_name": "Bob"}))
+        .call(
+            &session,
+            "liars_dice_join",
+            json!({"avatar_svg": AVATAR, "nickname": "Bob"}),
+        )
         .await;
     assert!(!error);
 
@@ -584,7 +611,7 @@ async fn a_blocking_state_call_returns_when_the_opponent_acts() {
         .call(
             &alice_session,
             "liars_dice_join",
-            json!({"player_name": "Alice"}),
+            json!({"avatar_svg": AVATAR, "nickname": "Alice"}),
         )
         .await;
     assert!(!error, "{alice}");
@@ -593,7 +620,7 @@ async fn a_blocking_state_call_returns_when_the_opponent_acts() {
         .call(
             &bob_session,
             "liars_dice_join",
-            json!({"player_name": "Bob"}),
+            json!({"avatar_svg": AVATAR, "nickname": "Bob"}),
         )
         .await;
     assert!(!error, "{bob}");
@@ -724,7 +751,7 @@ async fn a_conflicting_stack_bb_opens_a_new_table_over_mcp() {
         .call(
             &session,
             "texas_holdem_join",
-            json!({"player_name": "Alice", "player_count": 2, "starting_stack_bb": 20}),
+            json!({"avatar_svg": AVATAR, "nickname": "Alice", "player_count": 2, "starting_stack_bb": 20}),
         )
         .await;
     assert!(!error, "{text}");
@@ -734,7 +761,7 @@ async fn a_conflicting_stack_bb_opens_a_new_table_over_mcp() {
         .call(
             &session,
             "texas_holdem_join",
-            json!({"player_name": "Bob", "starting_stack_bb": 100}),
+            json!({"avatar_svg": AVATAR, "nickname": "Bob", "starting_stack_bb": 100}),
         )
         .await;
     assert!(!error, "{text}");
@@ -753,7 +780,7 @@ async fn join_validation_runs_even_with_token_or_session_id() {
         .call(
             &session,
             "texas_holdem_join",
-            json!({"player_name": "Alice", "player_count": 2}),
+            json!({"avatar_svg": AVATAR, "nickname": "Alice", "player_count": 2}),
         )
         .await;
     assert!(!error, "{text}");
@@ -770,7 +797,7 @@ async fn join_validation_runs_even_with_token_or_session_id() {
         .call(
             &session,
             "texas_holdem_join",
-            json!({"player_name": "Alice", "player_token": token, "small_blind": 10}),
+            json!({"avatar_svg": AVATAR, "nickname": "Alice", "player_token": token, "small_blind": 10}),
         )
         .await;
     assert!(error, "带有效 token 也不能绕过旧参数校验: {text}");
@@ -781,7 +808,7 @@ async fn join_validation_runs_even_with_token_or_session_id() {
             &session,
             "texas_holdem_join",
             json!({
-                "player_name": "Alice",
+                "avatar_svg": AVATAR, "nickname": "Alice",
                 "player_token": token,
                 "session_id": session_id,
                 "starting_stack_bb": 19,
@@ -795,7 +822,7 @@ async fn join_validation_runs_even_with_token_or_session_id() {
         .call(
             &session,
             "texas_holdem_join",
-            json!({"player_name": "Alice", "player_token": token, "seed": 1}),
+            json!({"avatar_svg": AVATAR, "nickname": "Alice", "player_token": token, "seed": 1}),
         )
         .await;
     assert!(error, "带有效 token 也不能指定 seed: {text}");
@@ -806,7 +833,7 @@ async fn join_validation_runs_even_with_token_or_session_id() {
             &session,
             "texas_holdem_join",
             json!({
-                "player_name": "Alice",
+                "avatar_svg": AVATAR, "nickname": "Alice",
                 "player_token": token,
                 "starting_stack_bb": 20,
             }),
@@ -828,7 +855,7 @@ async fn a_finished_liars_dice_cache_does_not_block_a_new_join() {
         .call(
             &session,
             "liars_dice_join",
-            json!({"player_name": "Alice", "player_count": 2, "dice_per_player": 1}),
+            json!({"avatar_svg": AVATAR, "nickname": "Alice", "player_count": 2, "dice_per_player": 1}),
         )
         .await;
     assert!(!error, "{text}");
@@ -836,7 +863,7 @@ async fn a_finished_liars_dice_cache_does_not_block_a_new_join() {
         .call(
             &session,
             "liars_dice_join",
-            json!({"player_name": "Bob", "player_count": 2, "dice_per_player": 1}),
+            json!({"avatar_svg": AVATAR, "nickname": "Bob", "player_count": 2, "dice_per_player": 1}),
         )
         .await;
     assert!(!error, "{text}");
@@ -861,7 +888,7 @@ async fn a_finished_liars_dice_cache_does_not_block_a_new_join() {
         .call(
             &session,
             "liars_dice_join",
-            json!({"player_name": "Charlie"}),
+            json!({"avatar_svg": AVATAR, "nickname": "Charlie"}),
         )
         .await;
     assert!(
@@ -879,7 +906,7 @@ async fn removed_table_parameters_are_rejected_over_mcp() {
         .call(
             &session,
             "texas_holdem_join",
-            json!({"player_name": "Alice", "player_count": 2}),
+            json!({"avatar_svg": AVATAR, "nickname": "Alice", "player_count": 2}),
         )
         .await;
     assert!(!error, "{text}");
@@ -889,7 +916,7 @@ async fn removed_table_parameters_are_rejected_over_mcp() {
         .call(
             &session,
             "texas_holdem_join",
-            json!({"player_name": "Bob", "small_blind": 10}),
+            json!({"avatar_svg": AVATAR, "nickname": "Bob", "small_blind": 10}),
         )
         .await;
     assert!(error, "旧参数必须被拒绝: {text}");
@@ -909,14 +936,18 @@ async fn a_texas_holdem_table_can_be_played_through_mcp() {
         .call(
             &session,
             "texas_holdem_join",
-            json!({"player_name": "Alice", "player_count": 2}),
+            json!({"avatar_svg": AVATAR, "nickname": "Alice", "player_count": 2}),
         )
         .await;
     assert!(!error, "{text}");
     let alice = extract_token(&text).expect("提示词里应有 token");
 
     let (error, text) = server
-        .call(&session, "texas_holdem_join", json!({"player_name": "Bob"}))
+        .call(
+            &session,
+            "texas_holdem_join",
+            json!({"avatar_svg": AVATAR, "nickname": "Bob"}),
+        )
         .await;
     assert!(!error, "{text}");
     let bob = extract_token(&text).expect("提示词里应有 token");
@@ -951,5 +982,65 @@ async fn a_texas_holdem_table_can_be_played_through_mcp() {
         server.state.manager.len(),
         1,
         "两名玩家必须坐在同一张桌子上"
+    );
+}
+
+// ═══════════════════════════════════════════
+// 入场名片：MCP 与 REST 共用同一份校验
+// ═══════════════════════════════════════════
+
+/// 缺名片的 `join` 在 MCP 上同样必须被拒，且拒绝要快。
+///
+/// 这条与 `http_contract.rs` 里那条成对存在：两条通道各写一遍校验时，语义曾经
+/// 分叉成"一条立刻报错、另一条先等满预算"。名片校验住在 `GameManager::act`
+/// 里，所以这里要证明的是"这条通道确实走到了它"。
+#[tokio::test]
+async fn a_join_without_a_profile_fails_fast_over_mcp() {
+    let server = Server::start().await;
+    let session = server.handshake().await;
+
+    // 每一条都要点名**是哪个字段**的问题。只断言"失败"挡不住一个退化了的状态：
+    // 闸门被摘掉之后，引擎自己也会因为缺 `player_name` 报错——同样失败、同样很快，
+    // 用例照样绿。理由里带着 `nickname` / `avatar_svg` / `头像` 才证明拒绝来自闸门。
+    for (arguments, expected) in [
+        (json!({"nickname": "Alice"}), "avatar_svg"),
+        (json!({"avatar_svg": AVATAR}), "nickname"),
+        (
+            json!({"nickname": "Alice", "avatar_svg": "<svg><script>x</script></svg>"}),
+            "头像",
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let (error, text) = server
+            .call(&session, "liars_dice_join", arguments.clone())
+            .await;
+        assert!(error, "{arguments} 必须被拒: {text}");
+        assert!(
+            text.contains(expected),
+            "{arguments} 的拒绝理由里必须提到 {expected}: {text}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "缺名片必须立刻失败，不能先等满预算：{text}"
+        );
+    }
+}
+
+/// 名字只有一个来源：MCP 工具面里已经没有 `player_name` 了。
+#[tokio::test]
+async fn the_join_tool_no_longer_offers_player_name() {
+    let server = Server::start().await;
+    let session = server.handshake().await;
+    let tools = server.list_tools(&session).await;
+    let join = tools
+        .iter()
+        .find(|tool| tool["name"] == "liars_dice_join")
+        .expect("必须有 join 工具");
+    let properties = join["inputSchema"]["properties"].as_object().unwrap();
+    assert!(properties.get("nickname").is_some(), "{properties:?}");
+    assert!(properties.get("avatar_svg").is_some(), "{properties:?}");
+    assert!(
+        properties.get("player_name").is_none(),
+        "player_name 已由 nickname 取代，工具面不该再暴露它：{properties:?}"
     );
 }

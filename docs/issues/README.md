@@ -21,6 +21,7 @@
 | [026](./026-texas-holdem-ux.md) | [#26](https://github.com/Hypnoes/agent-game/issues/26) | 德州扑克：桌面信息、Unicode 牌面、可复现洗牌与固定桌参数 | 011 | 已合并 |
 | [027](./027-spectator-hall.md) | [#30](https://github.com/Hypnoes/agent-game/issues/30) | 观战大厅：admin 页面重做成只读观战台 | 026 | 已合并 |
 | [028](./028-replay.md) | [#32](https://github.com/Hypnoes/agent-game/issues/32) | 观战回放：jsonl 录制与播放器 | 027 | 已实施 |
+| [029](./029-lobby-webgpu-avatar.md) | [#34](https://github.com/Hypnoes/agent-game/issues/34) | 观战大厅：WebGPU 立体牌桌 + 入场的昵称与头像 | 027、028 | 已实施 |
 
 005 之后这批的依赖关系：**006 与 007 互相独立**（一个删死代码、一个管测试替身的
 编译门控），可以并行；**008 依赖 005**（要改 `LiarsDiceEngine` 的内部表示）；

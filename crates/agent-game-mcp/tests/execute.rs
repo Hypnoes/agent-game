@@ -208,6 +208,12 @@ async fn call(
 // 工具面
 // ═══════════════════════════════════════════
 
+/// 入场必须带的一张最小头像。
+///
+/// 名片校验住在框架层（`GameManager::act`），所以每个走 `join` 的用例都要带上
+/// 昵称与头像——测试替身也不例外，那正是"两条通道共用同一份校验"的证明。
+const AVATAR: &str = r##"<svg viewBox="0 0 8 8"><circle cx="4" cy="4" r="3" fill="#0af"/></svg>"##;
+
 /// `two_player` 替身暴露的工具。
 ///
 /// 工具面由 `GameMeta` 声明，不是引擎的方法——见 `GameMeta::tools`。
@@ -220,8 +226,11 @@ fn two_player_tools() -> Vec<agent_game_server_core::ToolSpec> {
             "入场",
             json!({
                 "type": "object",
-                "properties": {"player_name": {"type": "string"}},
-                "required": ["player_name"],
+                "properties": {
+                    "nickname": {"type": "string"},
+                    "avatar_svg": {"type": "string"},
+                },
+                "required": ["nickname", "avatar_svg"],
             }),
         ),
         ToolSpec::new(
@@ -505,7 +514,7 @@ async fn the_same_token_returns_to_the_same_session_from_another_connection() {
         &server,
         CONN_A,
         "two_player_join",
-        json!({"player_name": "A"}),
+        json!({"nickname": "A", "avatar_svg": AVATAR}),
     )
     .await
     .unwrap();
@@ -516,7 +525,7 @@ async fn the_same_token_returns_to_the_same_session_from_another_connection() {
         &server,
         CONN_B,
         "two_player_join",
-        json!({"player_name": "A", "player_token": "tok-0"}),
+        json!({"nickname": "A", "avatar_svg": AVATAR, "player_token": "tok-0"}),
     )
     .await
     .unwrap();
@@ -545,7 +554,7 @@ async fn find_active_session_ignores_a_finished_session() {
         &ended,
         CONN_A,
         "two_player_join",
-        json!({"player_name": "A"}),
+        json!({"nickname": "A", "avatar_svg": AVATAR}),
     )
     .await
     .unwrap_err();
@@ -653,7 +662,7 @@ async fn a_request_without_a_token_still_reaches_its_cached_game() {
     let text = call(&server, CONN_A, "guess_number_guess", json!({"number": 50}))
         .await
         .unwrap();
-    assert!(!text.is_empty());
+    assert_ne!(text, "");
     assert_eq!(server.manager().len(), 1, "不带 token 的老用法不该开新局");
 }
 

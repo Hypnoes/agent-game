@@ -57,6 +57,11 @@ const FALLBACK_SESSION_KEY: &str = "__no_http_session__";
 const STARTING_ACTIONS: &[&str] = &["start", "join"];
 
 /// 建桌时会被剥掉的传输层专用参数。它们不属于创建参数。
+///
+/// 名片的那两个字段不写在这里，而是每次从 `profile::PROFILE_KEYS` 读：
+/// 那份常量是"名片字段"的**唯一定义**，大厅匹配与 REST 也用它。抄一份字面量
+/// 到这里，"漏改一处"就变成了静默失效——第二个人换个昵称会被判成"建桌参数
+/// 不兼容"，于是各开一桌。
 const TRANSPORT_KEYS: [&str; 2] = ["session_id", "timeout"];
 
 /// 签发单人局 token 的随机字节数。
@@ -295,6 +300,9 @@ impl AgentGameServer {
             ] {
                 setup.remove(transport_only);
             }
+            for profile_key in agent_game_server_core::profile::PROFILE_KEYS {
+                setup.remove(profile_key);
+            }
             if let Some(meta) = registry.get(game_type)
                 && let Some(validate) = meta.validate_create
             {
@@ -396,6 +404,11 @@ impl AgentGameServer {
             for transport_only in TRANSPORT_KEYS {
                 params.remove(transport_only);
             }
+            // 名片是入场动作的参数，不是建桌配置：留在 `params` 里，建桌那一侧
+            // 会把它当成"这张桌的配置"，于是第二个昵称不同的人自动另开一桌。
+            for profile_key in agent_game_server_core::profile::PROFILE_KEYS {
+                params.remove(profile_key);
+            }
             // 单人局的 token 由服务端签发，调用方带来的那个不参与建局：
             // 身份是服务端发的，不是调用方自报的。
             let issued_token = if is_single && starting {
@@ -450,6 +463,9 @@ impl AgentGameServer {
                 "action",
             ] {
                 setup.remove(transport_only);
+            }
+            for profile_key in agent_game_server_core::profile::PROFILE_KEYS {
+                setup.remove(profile_key);
             }
             let conflict = {
                 let engine = session.engine.lock().await;

@@ -199,12 +199,14 @@ async fn play(base: &str, players: usize) -> Result<()> {
     // 就得让 N 个人都在开局前入场。
     let mut tokens = Vec::with_capacity(players);
     let mut indices = Vec::with_capacity(players);
+    // 多人 join 必须带昵称与 SVG 头像（头像由服务端按白名单重建）。
+    let avatar = r##"<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="#3af"/></svg>"##;
     for (seat, conn) in conns.iter_mut().enumerate() {
         let name = format!("P{seat}");
         let (error, text) = conn
             .call(
                 "liars_dice_join",
-                json!({"player_name": name, "player_count": players}),
+                json!({"nickname": name, "avatar_svg": avatar, "player_count": players}),
             )
             .await?;
         if error {

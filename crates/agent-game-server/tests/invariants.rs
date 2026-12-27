@@ -560,3 +560,31 @@ fn guess_number_rejects_bool_as_a_number() {
     assert!(result.is_err(), "True 不是有意义的猜测");
     assert_eq!(engine.guess_count(), 0, "非法猜测不该计数");
 }
+
+// ═══════════════════════════════════════════
+// 不变量：多人引擎必须自报座位数
+// ═══════════════════════════════════════════
+
+/// `seat_capacity()` 的 trait 默认值是 `None`，而 `None` 的后果是"大厅不画空位"——
+/// 等待中的桌子看起来就像一局已经开打的对局，且没有任何报错。
+///
+/// 所以这条遍历注册表：**每个多人引擎都必须自报座位数**。删掉某个引擎的
+/// `seat_capacity()` 实现，这条会红；新加一款多人游戏忘了写，也会红。
+#[tokio::test]
+async fn every_multiplayer_engine_reports_its_seat_count() {
+    let state = AppState::with_defaults("x".to_owned());
+    let registry: Registry = state.manager.registry().clone();
+
+    for (game_type, meta) in registry.iter() {
+        if !meta.player_mode.is_multi() {
+            continue;
+        }
+        let engine = (meta.factory)(&CreateParams::default(), &state.config)
+            .unwrap_or_else(|error| panic!("{game_type} 造不出来: {error}"));
+        let capacity = engine.seat_capacity();
+        assert!(
+            capacity.is_some_and(|seats| seats >= 2),
+            "{game_type} 是多人游戏，必须自报至少两个座位，实际: {capacity:?}"
+        );
+    }
+}

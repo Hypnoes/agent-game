@@ -7,9 +7,16 @@
   <title>观战 · agent-game</title>
   <style>
     /* ── 观战大厅 ──
-       观战的人绝大多数时间只盯着一局，所以布局是"左栏在播列表 + 右侧舞台"，
-       而不是一张把所有字段压成一行单元格的表格。列表回答"现在有什么可看"，
-       舞台回答"这一局正在发生什么"。
+       观战的人绝大多数时间只盯着一张桌子，所以布局是"左栏在播列表 + 右侧大厅"。
+       大厅本身是**一张会动的牌桌**：椭圆桌面、环绕座位、头像章、空位、随当前
+       行动者缓动的镜头。列表回答"现在有什么可看"，大厅回答"谁坐在哪儿、轮到谁"。
+
+       渲染分两层：
+       - 场景层（`<canvas id="venue-canvas">`）：WebGPU 主路径，`navigator.gpu`
+         不可用时退到 Canvas2D。两份实现吃的是同一份场景数据（`buildScene`）与
+         同一份图集（`bakeAtlas`），所以降级只是观感降级，不是功能缺失。
+       - 信息层（`.venue-hud` / `.detail`）：照旧是 HTML。文字用 DOM 排比用 GPU
+         画省事得多，而且转义这件事只在这里发生。
 
        配色不按游戏名区分：`--accent` 由 `game_type` 字符串算出来（见 hueOf），
        新游戏接进来就有自己的颜色，页面不用为它加一行。 */
@@ -28,6 +35,7 @@
       --amber: #e3b341;
       --accent: #58a6ff;
       --seat: #58a6ff;
+      --felt: #17604f;
     }
 
     * {
@@ -119,9 +127,8 @@
 
     .topbar-stats b {
       color: var(--text);
-      font-variant-numeric: tabular-nums;
-      font-size: 15px;
-      margin-right: 3px;
+      font-weight: 600;
+      margin-right: 4px;
     }
 
     .topbar-actions {
@@ -131,36 +138,29 @@
       gap: 8px;
     }
 
-    /* 开关：`.on` 同时表达"已开启"与"当前生效"。
-       `aria-pressed` 与 `.on` 是同一份事实，拷屏给不了语义，所以两者都写。 */
     .toggle {
-      appearance: none;
       border: 1px solid var(--border-hi);
-      background: var(--card);
+      background: #0f1720;
       color: var(--muted);
       font: inherit;
       font-size: 12px;
-      padding: 5px 11px;
-      border-radius: 999px;
+      padding: 4px 10px;
+      border-radius: 7px;
       cursor: pointer;
-      transition: color .15s, border-color .15s, background .15s;
-    }
-
-    a.toggle {
       text-decoration: none;
-      display: inline-flex;
-      align-items: center;
+      transition: color .15s, border-color .15s, background .15s;
     }
 
     .toggle:hover {
       color: var(--text);
-      border-color: var(--dim);
+      border-color: #3b5168;
     }
 
     .toggle.on {
-      color: #cfe6ff;
-      border-color: #2f6ea8;
-      background: #12283c;
+      color: #06121c;
+      background: #6ab7ff;
+      border-color: #6ab7ff;
+      font-weight: 600;
     }
 
     .conn {
@@ -169,8 +169,7 @@
       gap: 6px;
       font-size: 12px;
       color: var(--muted);
-      padding-left: 6px;
-      min-width: 96px;
+      min-width: 104px;
     }
 
     .dot {
@@ -183,8 +182,7 @@
 
     .dot.live {
       background: var(--green);
-      box-shadow: 0 0 0 3px #3fb95026;
-      animation: pulse 2.4s infinite;
+      box-shadow: 0 0 0 3px #3fb95033;
     }
 
     .dot.warn {
@@ -196,61 +194,47 @@
     }
 
     .dot.pulse {
-      animation: flash .5s ease-out;
+      animation: pulse .6s ease-out;
     }
 
     @keyframes pulse {
-
-      0%,
-      100% {
-        opacity: 1
+      from {
+        box-shadow: 0 0 0 0 #6ab7ffcc;
       }
 
-      50% {
-        opacity: .35
-      }
-    }
-
-    @keyframes flash {
-      0% {
-        transform: scale(1.9);
-        background: #fff;
-      }
-
-      100% {
-        transform: scale(1);
+      to {
+        box-shadow: 0 0 0 9px #6ab7ff00;
       }
     }
 
     /* ── 回放控制条 ──
-       只在回放模式出现。放在 topbar 与内容之间（而不是塞进舞台里）：
-       舞台上每播一帧都会重建，滑块会被反复销毁，拖动直接断掉。 */
+       放在顶栏与内容之间，不放进大厅：大厅每播一帧都会重算场景，
+       而控制条是静态骨架，拖到一半被重建就断了。 */
     .replay-bar {
       grid-area: bar;
       display: flex;
       align-items: center;
-      gap: 14px;
-      padding: 8px 18px;
+      gap: 12px;
+      padding: 7px 18px;
+      background: #0c1218;
       border-bottom: 1px solid var(--border);
-      background: #0a1017;
     }
 
     .replay-bar[hidden] {
       display: none;
     }
 
-    .replay-bar input[type='range'] {
+    .replay-bar input[type=range] {
       flex: 1;
-      min-width: 120px;
-      accent-color: #58a6ff;
-      cursor: pointer;
+      accent-color: #6ab7ff;
+      height: 4px;
     }
 
     .replay-time {
       font-variant-numeric: tabular-nums;
       font-size: 12px;
       color: var(--muted);
-      min-width: 96px;
+      min-width: 92px;
       text-align: right;
     }
 
@@ -262,659 +246,352 @@
     /* ── 左栏 ── */
     .rail {
       grid-area: rail;
-      border-right: 1px solid var(--border);
       display: flex;
       flex-direction: column;
       min-height: 0;
-      background: #0b1118;
+      border-right: 1px solid var(--border);
+      background: #0b1016;
     }
 
     .rail-head {
       display: flex;
-      align-items: baseline;
       justify-content: space-between;
-      padding: 12px 16px 8px;
+      padding: 9px 14px;
       font-size: 11px;
       letter-spacing: .1em;
-      color: var(--dim);
       text-transform: uppercase;
+      color: var(--dim);
+      border-bottom: 1px solid var(--border);
     }
 
     .rail-list {
       overflow-y: auto;
-      padding: 0 10px 16px;
+      padding: 8px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 7px;
+      min-height: 0;
     }
 
     .game-card {
-      position: relative;
       border: 1px solid var(--border);
       border-left: 3px solid var(--accent);
-      border-radius: 10px;
+      border-radius: 8px;
       background: var(--card);
-      padding: 10px 12px;
+      padding: 8px 10px;
       cursor: pointer;
-      transition: background .15s, border-color .15s, transform .15s;
+      transition: background .15s, border-color .15s;
     }
 
     .game-card:hover {
       background: var(--card-hi);
-      border-color: var(--border-hi);
-      border-left-color: var(--accent);
     }
 
     .game-card.active {
       background: var(--card-hi);
-      border-color: var(--accent);
-      box-shadow: inset 0 0 0 1px #58a6ff33;
+      border-color: var(--border-hi);
+      box-shadow: inset 0 0 0 1px #2c3d5166;
     }
 
     .game-card.done {
-      opacity: .58;
+      opacity: .62;
     }
 
-    .game-card .row1 {
+    .row1 {
       display: flex;
       align-items: center;
-      gap: 6px;
-      margin-bottom: 4px;
+      justify-content: space-between;
+      gap: 8px;
     }
 
-    .game-card .name {
+    .row1 .name {
       font-weight: 600;
       font-size: 13px;
-      color: var(--text);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
     }
 
-    .game-card .phase {
-      margin-left: auto;
+    .phase {
       font-size: 10px;
-      letter-spacing: .04em;
-      padding: 1px 6px;
-      border-radius: 999px;
+      letter-spacing: .06em;
+      text-transform: uppercase;
+      color: var(--dim);
       border: 1px solid var(--border-hi);
-      color: var(--muted);
-      white-space: nowrap;
+      border-radius: 5px;
+      padding: 1px 5px;
     }
 
-    .game-card .phase.live {
-      color: #9fd2ff;
-      border-color: #2f6ea8;
-      background: #12283c;
+    .phase.live {
+      color: var(--green);
+      border-color: #3fb95055;
     }
 
-    .game-card .summary {
+    .summary {
+      margin-top: 4px;
       font-size: 12px;
       color: var(--muted);
-      white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
-    .game-card .stamp {
-      margin-top: 5px;
+    .stamp {
+      margin-top: 3px;
       font-size: 11px;
       color: var(--dim);
-      display: flex;
-      align-items: center;
-      gap: 5px;
     }
 
-    .game-card .stamp .hot {
-      color: var(--green);
+    .stamp .hot {
+      color: var(--amber);
+      margin-right: 4px;
     }
 
     .rail-empty,
     .rail-error {
-      margin: 6px;
       padding: 18px 12px;
-      border: 1px dashed var(--border-hi);
-      border-radius: 10px;
-      color: var(--dim);
       font-size: 12px;
+      color: var(--dim);
       text-align: center;
       line-height: 1.7;
     }
 
     .rail-error {
-      border-style: solid;
-      border-color: #5a2b2b;
-      background: #1d1113;
-      color: #f0a9a5;
-      text-align: left;
+      color: #f0524bcc;
     }
 
-    .rail-error code {
-      color: #ffd9d6;
-    }
-
-    /* ── 舞台 ── */
+    /* ── 大厅 ── */
     .stage {
       grid-area: stage;
+      display: grid;
+      grid-template-rows: minmax(260px, 52fr) minmax(0, 48fr);
+      min-height: 0;
       min-width: 0;
-      overflow-y: auto;
-      padding: 20px 22px 64px;
     }
 
-    .stage-head {
+    .venue {
+      position: relative;
+      overflow: hidden;
+      border-bottom: 1px solid var(--border);
+      background:
+        radial-gradient(900px 460px at 50% 8%, #17313a 0%, transparent 62%),
+        linear-gradient(180deg, #0c141b 0%, #070b0f 100%);
+    }
+
+    .venue canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: manipulation;
+    }
+
+    .venue-hud {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
       display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 10px;
-      margin-bottom: 14px;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 12px 14px;
     }
 
-    .stage-head .title {
-      font-size: 19px;
-      font-weight: 600;
-      letter-spacing: .01em;
+    .venue-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
     }
 
     .badge {
-      font-size: 12px;
-      padding: 2px 9px;
-      border-radius: 6px;
-      color: #0a0e13;
-      background: var(--accent);
+      font-size: 11px;
       font-weight: 600;
+      letter-spacing: .06em;
+      color: #06121c;
+      background: var(--accent);
+      border-radius: 6px;
+      padding: 2px 8px;
+    }
+
+    .venue-title {
+      font-size: 12px;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
 
     .pill {
-      font-size: 11px;
-      padding: 2px 8px;
-      border-radius: 999px;
+      font-size: 10px;
+      letter-spacing: .06em;
+      text-transform: uppercase;
+      border-radius: 5px;
+      padding: 1px 6px;
       border: 1px solid var(--border-hi);
       color: var(--muted);
-      letter-spacing: .04em;
     }
 
     .pill.live {
-      color: #9fd2ff;
-      border-color: #2f6ea8;
-      background: #12283c;
+      color: var(--green);
+      border-color: #3fb95055;
     }
 
     .pill.done {
-      color: #a5e8ac;
-      border-color: #2d6b36;
-      background: #10241a;
-    }
-
-    .sid {
-      font-size: 11px;
       color: var(--dim);
-      padding: 2px 7px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      background: var(--bg-soft);
     }
 
-    .stage-meta {
+    .venue-meta {
       margin-left: auto;
       display: flex;
-      gap: 14px;
+      gap: 10px;
+      font-size: 11px;
+      color: var(--dim);
+    }
+
+    .venue-legend {
+      display: flex;
+      gap: 12px;
+      font-size: 11px;
+      color: var(--dim);
+    }
+
+    .venue-legend b {
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .blank {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-content: center;
+      gap: 6px;
+      text-align: center;
       font-size: 12px;
       color: var(--dim);
+      padding: 24px;
+      /* 必须不透明：空白态要盖住画布与 HUD，上一份录制的牌面或标题不能透出来 */
+      background: #070b0f;
     }
 
-    .panel {
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      background: var(--card);
-      padding: 14px 16px;
-      margin-bottom: 12px;
+    .blank[hidden] {
+      display: none;
     }
 
-    .panel-head {
+    .blank .big {
+      font-size: 15px;
+      color: var(--text);
+      font-weight: 600;
+      margin-bottom: 2px;
+    }
+
+    .blank .problem {
+      margin-top: 6px;
+      color: #f0524bcc;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      max-width: 60ch;
+    }
+
+    /* ── 信息层 ── */
+    .detail {
+      overflow-y: auto;
+      padding: 12px 14px 24px;
       display: flex;
-      align-items: baseline;
-      gap: 8px;
-      font-size: 11px;
-      letter-spacing: .1em;
-      color: var(--dim);
-      text-transform: uppercase;
-      margin-bottom: 10px;
+      flex-direction: column;
+      gap: 12px;
+      min-height: 0;
     }
 
-    .panel-head .note {
-      margin-left: auto;
-      letter-spacing: 0;
-      text-transform: none;
-      font-size: 11px;
-      color: var(--dim);
-    }
-
-    /* 指标条：一眼看全"这一局的几个数"。 */
     .metrics {
       display: flex;
       flex-wrap: wrap;
-      gap: 10px;
-      margin-bottom: 12px;
+      gap: 8px;
     }
 
     .metric {
+      background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      background: var(--bg-soft);
-      padding: 8px 13px;
-      min-width: 84px;
+      border-radius: 8px;
+      padding: 6px 10px;
+      min-width: 74px;
     }
 
     .metric .k {
       font-size: 10px;
-      letter-spacing: .09em;
-      color: var(--dim);
+      letter-spacing: .08em;
       text-transform: uppercase;
+      color: var(--dim);
     }
 
     .metric .v {
-      font-size: 19px;
+      font-size: 16px;
+      font-weight: 600;
       font-variant-numeric: tabular-nums;
-      line-height: 1.25;
     }
 
     .metric .v small {
-      font-size: 12px;
-      color: var(--muted);
-      margin-left: 3px;
-    }
-
-    /* 桌面中心：公共牌 / 底池 / 当前叫数 */
-    .center {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 12px 22px;
-      padding: 14px 16px;
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      background:
-        radial-gradient(600px 160px at 50% 0%, #1b2836 0%, transparent 70%),
-        #0f1620;
-      margin-bottom: 12px;
-    }
-
-    .center-label {
-      font-size: 10px;
-      letter-spacing: .1em;
-      color: var(--dim);
-      text-transform: uppercase;
-      margin-bottom: 5px;
-    }
-
-    .cards {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      align-items: center;
-    }
-
-    .card {
-      width: 38px;
-      height: 52px;
-      border-radius: 7px;
-      display: inline-flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 1px;
-      line-height: 1;
-      background: linear-gradient(180deg, #fbf9f4, #ece7dc);
-      color: #151a20;
-      box-shadow: 0 3px 8px #00000059, inset 0 0 0 1px #ffffff99;
-      user-select: none;
-    }
-
-    .card .rank {
-      font-size: 17px;
-      font-weight: 600;
-    }
-
-    .card .suit {
-      font-size: 14px;
-    }
-
-    .card.red {
-      color: #c4372f;
-    }
-
-    /* 牌背与"认不出的牌"共用一套壳，免得两者在页面上长得不一样 */
-    .card.back {
-      background:
-        repeating-linear-gradient(45deg, #24384f 0 6px, #1b2a3c 6px 12px);
-      box-shadow: inset 0 0 0 1px #35506e;
-    }
-
-    .card.plain {
       font-size: 11px;
-      color: #3a4148;
-      overflow: hidden;
-    }
-
-    .card.mini {
-      width: 21px;
-      height: 28px;
-      border-radius: 4px;
-      gap: 0;
-      box-shadow: 0 1px 3px #0000004d;
-      vertical-align: -4px;
-    }
-
-    .card.mini .rank {
-      font-size: 11px;
-    }
-
-    .card.mini .suit {
-      font-size: 9px;
-    }
-
-    .die {
-      width: 34px;
-      height: 34px;
-      border-radius: 8px;
-      padding: 5px;
-      display: inline-grid;
-      grid-template-columns: repeat(3, 1fr);
-      grid-template-rows: repeat(3, 1fr);
-      gap: 2px;
-      background: linear-gradient(180deg, #f5f3ec, #ddd9cf);
-      box-shadow: 0 2px 6px #00000047;
-      user-select: none;
-    }
-
-    .die i {
-      border-radius: 50%;
-      background: transparent;
-    }
-
-    .die i.on {
-      background: #1a1f26;
-    }
-
-    .die.plain {
-      display: inline-grid;
-      place-items: center;
-      font-size: 12px;
-      color: #33383f;
-    }
-
-    .empty-slot {
-      width: 38px;
-      height: 52px;
-      border-radius: 7px;
-      border: 1px dashed var(--border-hi);
-      background: #0b1017;
-    }
-    .pot {
-      font-size: 26px;
-      font-variant-numeric: tabular-nums;
-      line-height: 1.2;
-    }
-
-    /* 搜索范围条：把"猜过的数落在哪、目标在哪"画成一条轴。
-       只看事件流里的一串数字看不出收敛趋势，落在轴上一眼就明白。 */
-    .range {
-      position: relative;
-      height: 44px;
-      margin: 2px 0 -4px;
-    }
-
-    .range-track {
-      position: absolute;
-      left: 0;
-      right: 0;
-      top: 20px;
-      height: 4px;
-      border-radius: 3px;
-      background: linear-gradient(90deg, #1b2734, #26374a);
-    }
-
-    .mark {
-      position: absolute;
-      top: 9px;
-      width: 2px;
-      height: 26px;
-      border-radius: 1px;
-      background: var(--accent);
-      opacity: .5;
-      transform: translateX(-50%);
-    }
-
-    .mark.last {
-      top: 5px;
-      width: 3px;
-      height: 34px;
-      opacity: 1;
-      box-shadow: 0 0 12px -2px var(--accent);
-    }
-
-    .mark.answer {
-      top: 5px;
-      width: 3px;
-      height: 34px;
-      background: var(--green);
-      opacity: .95;
-      box-shadow: 0 0 14px -2px var(--green);
-    }
-
-    .sub {
-      font-size: 12px;
       color: var(--muted);
+      margin-left: 2px;
     }
 
-    /* 当前叫数：这一局最该被看见的一行。 */
-    .call {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      padding: 12px 18px;
-      border-radius: 14px;
-      margin-bottom: 12px;
-      border: 1px solid #2f6ea8;
-      background: linear-gradient(90deg, #12283c, #0f1620 70%);
-      flex-wrap: wrap;
-    }
-
-    .call .who {
-      font-size: 13px;
-      color: #9fd2ff;
-    }
-
-    .call .what {
-      font-size: 30px;
-      font-weight: 600;
-      letter-spacing: .04em;
-      font-variant-numeric: tabular-nums;
-    }
-
-    .call .say {
-      font-size: 13px;
-      color: var(--muted);
-      font-style: italic;
-      max-width: 46ch;
-    }
-
-    /* ── 座位 ── */
-    .seats {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(178px, 1fr));
-      gap: 10px;
-      margin-bottom: 12px;
-    }
-
-    .seat {
-      position: relative;
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      background: var(--card);
-      padding: 10px 12px 11px;
-      min-height: 106px;
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
-      transition: border-color .2s, box-shadow .2s;
-    }
-
-    /* 轮到谁：整张座位卡亮起来，而不是只改一个字的颜色——
-       观战时视线落在牌面与筹码上，边框比文字更容易被扫到。 */
-    .seat.acting {
-      border-color: var(--seat);
-      box-shadow: 0 0 0 1px var(--seat), 0 0 22px -6px var(--seat);
-      background: linear-gradient(180deg, #17212c, #121a23);
-    }
-
-    .seat.acting::after {
-      content: "";
-      position: absolute;
-      inset: -1px;
-      border-radius: 12px;
-      border: 1px solid var(--seat);
-      opacity: .45;
-      animation: pulse 2s infinite;
-      pointer-events: none;
-    }
-
-    .seat.folded,
-    .seat.out {
-      opacity: .42;
-    }
-
-    .seat-head {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .seat-no {
-      width: 18px;
-      height: 18px;
-      border-radius: 5px;
-      display: grid;
-      place-items: center;
-      font-size: 11px;
-      color: #0a0e13;
-      background: var(--seat);
-      font-weight: 700;
-      flex: none;
-    }
-
-    .seat-name {
-      font-size: 13px;
-      font-weight: 600;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .tag {
-      font-size: 10px;
-      padding: 0 5px;
-      border-radius: 4px;
-      border: 1px solid var(--border-hi);
-      color: var(--muted);
-      flex: none;
-    }
-
-    .tag.dealer {
-      color: #0a0e13;
-      background: #c9d1d9;
-      border-color: #c9d1d9;
-    }
-
-    .tag.out {
-      color: #f0a9a5;
-      border-color: #5a2b2b;
-    }
-
-    .tag.allin {
-      color: #0a0e13;
-      background: var(--amber);
-      border-color: var(--amber);
-    }
-
-    .seat-foot {
-      display: flex;
-      align-items: baseline;
-      gap: 8px;
-      font-size: 12px;
-      color: var(--muted);
-      margin-top: auto;
-    }
-
-    .seat-foot .chips {
-      font-size: 17px;
-      color: var(--text);
-      font-variant-numeric: tabular-nums;
-    }
-
-    .seat-foot .bet {
-      font-variant-numeric: tabular-nums;
-    }
-
-    .seat-foot .thinking {
-      margin-left: auto;
-      font-size: 11px;
-      color: var(--seat);
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-    }
-
-    .seat-last {
-      font-size: 11px;
-      color: var(--dim);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    /* ── 双栏：事件流 + 侧栏 ── */
     .cols {
       display: grid;
-      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
       gap: 12px;
-      align-items: start;
     }
 
     .cols.single {
       grid-template-columns: minmax(0, 1fr);
     }
 
+    .panel,
+    .aside-panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 11px;
+    }
+
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 11px;
+      letter-spacing: .09em;
+      text-transform: uppercase;
+      color: var(--dim);
+      margin-bottom: 7px;
+    }
+
+    .panel-head .note,
+    .note {
+      font-size: 11px;
+      letter-spacing: 0;
+      text-transform: none;
+      color: var(--dim);
+    }
+
     .feed-list {
       list-style: none;
       display: flex;
       flex-direction: column;
-      gap: 2px;
-      max-height: 46vh;
+      gap: 5px;
+      max-height: 260px;
       overflow-y: auto;
-      margin: -2px -4px;
-      padding: 2px 4px;
     }
 
     .feed-item {
-      display: grid;
-      grid-template-columns: 9px 88px minmax(0, 1fr);
-      gap: 9px;
+      display: flex;
+      gap: 7px;
       align-items: baseline;
-      padding: 5px 6px;
-      border-radius: 7px;
-      font-size: 12.5px;
-    }
-
-    .feed-item:hover {
-      background: #ffffff08;
+      font-size: 12px;
+      line-height: 1.45;
     }
 
     .feed-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 2px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
       background: var(--seat);
-      transform: translateY(-1px);
+      flex: none;
+      margin-top: 5px;
     }
 
     .feed-dot.system {
@@ -922,213 +599,179 @@
     }
 
     .feed-who {
-      color: var(--seat);
-      white-space: nowrap;
+      color: var(--muted);
+      flex: none;
+      max-width: 8em;
       overflow: hidden;
       text-overflow: ellipsis;
-      font-size: 12px;
+      white-space: nowrap;
     }
 
     .feed-text {
       color: var(--text);
-      min-width: 0;
-      overflow-wrap: anywhere;
     }
 
     .feed-note {
-      grid-column: 3;
       color: var(--dim);
-      font-size: 11.5px;
       font-style: italic;
-      overflow-wrap: anywhere;
-    }
-
-    /* 只有最新一条入场——列表顺序是"最新在上"，
-       所以每次重绘时第一行动就能告诉观众"刚刚发生了什么"。 */
-    .feed-list li:first-child {
-      animation: slideIn .28s ease-out;
-    }
-
-    @keyframes slideIn {
-      from {
-        opacity: 0;
-        transform: translateY(-5px);
-      }
-
-      to {
-        opacity: 1;
-        transform: none;
-      }
     }
 
     .kv {
-      display: grid;
-      grid-template-columns: minmax(70px, auto) minmax(0, 1fr);
-      gap: 3px 12px;
-      font-size: 12.5px;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+      padding: 2px 0;
     }
 
     .kv .k {
       color: var(--dim);
-      white-space: nowrap;
     }
 
     .kv .v {
       color: var(--text);
-      overflow-wrap: anywhere;
+      text-align: right;
+      word-break: break-word;
     }
 
-    .aside-panel+.aside-panel {
-      margin-top: 10px;
-      padding-top: 10px;
-      border-top: 1px solid var(--border);
+    .sub {
+      font-size: 11px;
+      color: var(--dim);
     }
 
     .sub-label {
       font-size: 11px;
       color: var(--dim);
-      margin-top: 8px;
-      letter-spacing: .04em;
-    }
-
-    .showdown {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      margin: 6px 0 2px;
+      margin: 6px 0 3px;
     }
 
     .showdown-row {
-      display: grid;
-      grid-template-columns: minmax(48px, auto) minmax(0, 1fr) auto;
+      display: flex;
       align-items: center;
       gap: 8px;
       font-size: 12px;
+      padding: 2px 0;
     }
 
     .sd-name {
       color: var(--muted);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
     }
 
     .sd-hand {
       color: var(--dim);
-      font-size: 11px;
-      white-space: nowrap;
-      text-align: right;
+      margin-left: auto;
+    }
+
+    .range {
+      position: relative;
+      height: 22px;
+      margin: 4px 0 2px;
+    }
+
+    .range-track {
+      position: absolute;
+      top: 9px;
+      left: 0;
+      right: 0;
+      height: 4px;
+      border-radius: 2px;
+      background: linear-gradient(90deg, #22303f, #2c3d51);
+    }
+
+    .mark {
+      position: absolute;
+      top: 5px;
+      width: 2px;
+      height: 12px;
+      background: var(--muted);
+      border-radius: 1px;
+    }
+
+    .mark.last {
+      background: #6ab7ff;
+      box-shadow: 0 0 0 2px #6ab7ff33;
+    }
+
+    .mark.answer {
+      background: var(--green);
+      width: 3px;
     }
 
     .raw {
-      margin-top: 12px;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      background: var(--bg-soft);
+      font-size: 11px;
+      color: var(--dim);
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
     }
 
     .raw summary {
       cursor: pointer;
-      padding: 9px 14px;
-      font-size: 11px;
-      letter-spacing: .08em;
-      color: var(--dim);
-      text-transform: uppercase;
     }
 
     .raw pre {
-      margin: 0;
-      padding: 0 14px 14px;
-      overflow-x: auto;
-      font-size: 11.5px;
-      line-height: 1.6;
+      margin-top: 6px;
+      max-height: 240px;
+      overflow: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       color: var(--muted);
     }
 
-    .raw-note {
-      padding: 0 14px 12px;
-      font-size: 12px;
-      color: var(--dim);
+    /* 牌面：引擎给的是 Unicode 扑克牌字符，多数 Windows 字体没有那个字形
+       （画出来是一排方框）。这里解析出点数与花色，用文字 + CSS 自己画。
+       只剩事件流与摊牌用得上它，大厅里的牌在画布上画。 */
+    .cards {
+      display: flex;
+      gap: 3px;
+      flex-wrap: wrap;
     }
 
-    /* ── 空态 ── */
-    .blank {
-      height: 100%;
-      min-height: 320px;
-      display: grid;
-      place-content: center;
-      gap: 10px;
-      text-align: center;
-      color: var(--dim);
+    .card {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-width: 22px;
+      height: 30px;
+      border-radius: 4px;
+      background: #f2f5f8;
+      color: #12181f;
+      font-size: 11px;
+      line-height: 1;
+      font-weight: 700;
+      border: 1px solid #ffffff22;
     }
 
-    .blank .big {
-      font-size: 16px;
+    .card.red {
+      color: #c0392b;
+    }
+
+    .card.mini {
+      min-width: 16px;
+      height: 22px;
+      font-size: 9px;
+    }
+
+    .card.back {
+      background: repeating-linear-gradient(45deg, #1d3040, #1d3040 3px, #16242f 3px, #16242f 6px);
+      border-color: #2c3d51;
+      min-width: 16px;
+      height: 22px;
+    }
+
+    .card.plain {
+      background: #1a2430;
       color: var(--muted);
+      font-weight: 500;
     }
 
-    .blank .problem {
-      font-size: 12px;
-      color: #f0a9a5;
-      max-width: 46ch;
-      margin: 0 auto;
-    }
-
-    .blank code {
-      color: var(--text);
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 2px 6px;
-    }
-
-    ::-webkit-scrollbar {
-      width: 9px;
-      height: 9px;
-    }
-
-    ::-webkit-scrollbar-thumb {
-      background: #23303f;
-      border-radius: 9px;
-    }
-
-    ::-webkit-scrollbar-track {
-      background: transparent;
-    }
-
-    @media (max-width:900px) {
+    @media (max-width: 1080px) {
       .shell {
-        grid-template-columns: 1fr;
-        grid-template-rows: auto auto auto minmax(0, 1fr);
-        grid-template-areas:
-          "top"
-          "bar"
-          "rail"
-          "stage";
-      }
-
-      .rail {
-        border-right: 0;
-        border-bottom: 1px solid var(--border);
-      }
-
-      .rail-list {
-        flex-direction: row;
-        overflow-x: auto;
-        padding-bottom: 10px;
-      }
-
-      .game-card {
-        min-width: 210px;
+        grid-template-columns: 240px minmax(0, 1fr);
       }
 
       .cols {
-        grid-template-columns: 1fr;
-      }
-
-      .stage-meta {
-        margin-left: 0;
-        width: 100%;
+        grid-template-columns: minmax(0, 1fr);
       }
     }
   </style>
@@ -1153,8 +796,7 @@
           title="牌面与骰面是只有这里能看到的信息；转播或截图时关掉它">上帝视角</button>
         <button class="toggle on" id="toggle-follow" type="button" aria-pressed="true"
           title="新开一局时自动切过去">自动跟随</button>
-        <a class="toggle" id="open-replays" href="?replay=list"
-          title="看这台服务录下来的对局">回放</a>
+        <a class="toggle" id="open-replays" href="?replay=list" title="看这台服务录下来的对局">回放</a>
         <span class="conn" id="conn"><span class="dot dead"></span><span id="conn-text">连接中</span></span>
       </div>
     </header>
@@ -1176,33 +818,49 @@
       <div class="rail-list" id="rail-list"></div>
     </aside>
 
-    <main class="stage" id="stage"></main>
+    <main class="stage" id="stage">
+      <div class="venue">
+        <canvas id="venue-canvas" aria-label="牌桌场景"></canvas>
+        <div class="venue-hud">
+          <div class="venue-head" id="venue-head"></div>
+          <div class="venue-legend" id="venue-legend"></div>
+        </div>
+        <div class="blank" id="venue-blank"></div>
+      </div>
+      <div class="detail" id="detail"></div>
+    </main>
   </div>
 
   <script>
     // ── 这个页面是什么 ──
     //
-    // 一个**只读**观战台：左栏是在播对局，右栏是选中那一局的桌面。
-    // 它不发任何写请求——`/api/v1/games/*/actions` 是 Agent 的入口，
-    // 观战页面不应该抢这个能力（页面被截图、被贴进群里时尤其如此）。
+    // 一个**只读**观战厅：左栏是在播对局，右侧是一张会动的牌桌 + 这一局的信息。
+    // 它不发任何写请求——`/api/v1/games/*/actions` 是 Agent 的入口，观战页面
+    // 不应该抢这个能力（页面被截图、被贴进群里时尤其如此）。
     //
     // 数据来自两个 GET 加一条 WS 连接：`/api/v1/admin/games`（带回每局的
-    // `state`，即引擎的 admin 视图）、`/api/v1/admin/ws`（只推"变了"这一个
-    // 信号）；回放模式换掉这两条，读 `/api/v1/admin/replays` 与其详情。
-    // 舞台从不单独去打 `/games/{id}`——列表已经带回同一份 `state`，少一个
-    // 接口就少一处"两边取到的不是同一份"的可能。
+    // `state` 与座位卡 `roster`）、`/api/v1/admin/ws`（只推"变了"这一个信号）；
+    // 回放模式换掉这两条，读 `/api/v1/admin/replays` 与其详情。
+    // 页面从不单独去打 `/games/{id}`——列表已经带回同一份 `state`，少一个接口
+    // 就少一处"两边取到的不是同一份"的可能。
     //
-    // 三条渲染约定：
+    // 四条渲染约定：
     //
-    // 1. **按结构认字段，不按游戏名分支。** `players` 是数组就是多人局，
-    //    里面有对象就是带筹码的座位，是字符串就是只报名的那种；`board` 是
-    //    数组就有公共牌；`hole_cards` / `all_dice` 是秘密牌面。新游戏只要
-    //    用这几类结构，页面零改动就能显示；认不出的字段进最后的"原始状态"。
-    // 2. **秘密字段只有两个取值口**（`secretOf` / `secretCount`）。前者在
-    //    关掉上帝视角时返回 null，后者只给张数。牌面是秘密、张数不是——
-    //    所以遮挡后仍然画得出几张牌背。
-    // 3. **玩家颜色由座位号算出来**（`colorForSeat`），座位卡与事件流用同一
-    //    份颜色，眼睛能把"谁做了什么"连起来。颜色不进任何名字表。
+    // 1. **按结构认字段，不按游戏名分支。** `players` 是数组就是多人局，里面有
+    //    对象就是带筹码的座位，是字符串就是只报名的那种；`board` 是数组就有
+    //    公共牌；`hole_cards` / `all_dice` 是秘密牌面。新游戏只要用这几类结构，
+    //    页面零改动就能显示；认不出的字段进最后的"原始状态"。
+    // 2. **秘密字段只有两个取值口**（`secretOf` / `secretCount`）。前者在关掉
+    //    上帝视角时返回 null，后者只给张数。牌面是秘密、张数不是——所以遮挡后
+    //    仍然画得出几张牌背。
+    // 3. **场景是纯数据**。`buildScene()` 只算"画什么、画在哪"，不碰 DOM、
+    //    不碰 GPU；WebGPU 与 Canvas2D 两份渲染器吃同一份结果。这样"舞台长什么样"
+    //    在没有浏览器的环境里也能验（`tools/verify-admin-ui.js`）。
+    // 4. **座位卡来自信封，不来自引擎**。昵称与头像由框架层校验并随 `roster`
+    //    下发，引擎的 `players` 只说"谁坐在第几号位"。两者按序号对应。
+    //
+    // 名字、留言、日志文案都直接来自 Agent。上屏的两条路各自守住注入面：
+    // HTML 走 `esc()`，画布走 `fillText`（文本永远不是标记）。
 
     const API = {
       games: '/api/v1/admin/games',
@@ -1244,6 +902,15 @@
     const RECONNECT_MS = 4000;
     const FEED_LIMIT = 60;
     const BOARD_SLOTS = 5;
+    // 席位驱动的场景项与布局都有固定上限。坏数据（例如一个超大 capacity）不能
+    // 把浏览器拖进百万次循环或 OOM；超出时只画前 32 席并在图例里说明。
+    const VENUE_MAX_SLOTS = 32;
+
+    // 场景的设计分辨率。所有几何都在这套坐标里算，渲染时再按画布实际大小缩放，
+    // 于是"座位摆在哪"与"窗口多大"无关——测试也就不用模拟窗口。
+const SCENE_W = 1000;
+const SCENE_H = 560;
+const ATLAS_WIDTH = 2048;
 
     // 页面自己的状态。`observed` 记录的是**本页看到过什么**，不是服务端的
     // 真相：接口没有"最后动作时刻"，所以"3 秒前有动作"只在本页真的看到
@@ -1274,10 +941,15 @@
       // `loadReplayList` 之后还会走一遍 `applyReplayFrame` → `renderReplayRail`，
       // 当场写的错误会被空态盖成"还没有录制"，403 就变成了"没录过"。
       replayProblem: null,
+      // 进入某条录制失败（读不出/空录制）时留在舞台上的原因。没有它，失败后
+      // 点遮挡开关触发 `renderStage(true)` 会把回放错误当成实时空态画。
+      replayFailure: null,
     };
 
     // 左栏（录制列表）上次画出来的签名：播放时每帧都会重算，签名没变就不重画。
     let renderedReplayRail = null;
+    // enterReplay 的请求序号：快速 A→B 时，A 的迟到响应不得覆盖 B。
+    let replayRequestSeq = 0;
 
     // 播放器。`id == null` 表示实时模式——页面里所有"现在是几点"的判断都看它。
     const player = {
@@ -1289,6 +961,9 @@
       playing: false,
       speed: 1,
       timer: null,
+      // 回放里座位卡只在变化的那一帧出现（见服务端 `recorder`），所以这一份
+      // 是"读到当前帧为止最后一次见到的座位卡"。
+      roster: null,
     };
 
     // ── 转义 ──
@@ -1326,6 +1001,31 @@
     // 起点 197° 避开与强调色撞色最多的红区。
     function colorForSeat(index) {
       return `hsl(${(Number(index) * 53 + 197) % 360} 58% 64%)`;
+    }
+
+    // 场景里要的是 rgb 三元组而不是 CSS 字符串（GPU 侧要按通道乘 alpha），
+    // 所以座位色另给一份。与 `colorForSeat` 同一套色相，公式只此一处。
+    function seatRgb(index) {
+      const hue = (Number(index) * 53 + 197) % 360;
+      return hslToRgb(hue, 0.58, 0.64);
+    }
+
+    function hslToRgb(hue, saturation, lightness) {
+      const c = (1 - Math.abs(2 * lightness - 1)) * saturation;
+      const h = (((hue % 360) + 360) % 360) / 60;
+      const x = c * (1 - Math.abs((h % 2) - 1));
+      const [r, g, b] = h < 1 ? [c, x, 0]
+        : h < 2 ? [x, c, 0]
+          : h < 3 ? [0, c, x]
+            : h < 4 ? [0, x, c]
+              : h < 5 ? [x, 0, c]
+                : [c, 0, x];
+      const m = lightness - c / 2;
+      return [r + m, g + m, b + m].map((channel) => Math.round(clamp01(channel) * 255));
+    }
+
+    function clamp01(value) {
+      return Math.min(1, Math.max(0, Number(value) || 0));
     }
 
     // ── 时间 ──
@@ -1419,6 +1119,7 @@
     function seatsOf(state) {
       const players = Array.isArray(state.players) ? state.players : [];
       const alive = Array.isArray(state.alive) ? state.alive : [];
+      const turn = state.current_turn == null ? null : Number(state.current_turn);
       return players.map((player, index) => {
         const seat = {
           index,
@@ -1429,6 +1130,7 @@
           stack: null,
           bet: null,
           last: null,
+          active: index === turn,
           cards: secretOf(state, 'hole_cards', index),
           dice: secretOf(state, 'all_dice', index),
           cardCount: secretCount(state, 'hole_cards', index),
@@ -1447,6 +1149,47 @@
         }
         return seat;
       });
+    }
+
+    // ── 座位卡 ──
+    //
+    // 信封里的 `roster` 是框架层校验过的座位卡（昵称 + 规范化 SVG），按入场
+    // 顺序排列，与引擎的 `players` 同序。老服务端与 029 之前的录制没有这个
+    // 字段，所以每一处都允许它缺席——缺席时退回引擎给的名字，不编一个昵称。
+    function rosterOf(game) {
+      if (Array.isArray(game.roster)) return game.roster;
+      // 回放：帧里只在座位卡变化时带 `roster`，这份是读到当前帧为止的那一张。
+      if (player.id != null && Array.isArray(player.roster)) return player.roster;
+      return [];
+    }
+
+    function seatCard(game, index) {
+      const card = rosterOf(game)[Number(index)];
+      if (card == null || typeof card !== 'object') return null;
+      const nickname = typeof card.nickname === 'string' && card.nickname ? card.nickname : null;
+      const avatar = typeof card.avatar === 'string' && card.avatar ? card.avatar : null;
+      if (nickname == null && avatar == null) return null;
+      return { nickname, avatar };
+    }
+
+    // 头像 → `data:` URI。
+    //
+    // 走 `<img>` / `ImageBitmap` 而不是把 SVG 插进 DOM：`<img>` 里的 SVG 不执行
+    // 脚本，这是浏览器给的第二道防线；第一道在服务端——那里存的是白名单重建
+    // 出来的那一份，原文根本没被保留。
+    //
+    // 用 `encodeURIComponent` 而不是 base64：SVG 里的非 ASCII 不需要额外的
+    // 编解码，而 `#`（颜色值里全是它）在 data URI 里必须转义。
+    function avatarUri(svg) {
+      if (typeof svg !== 'string' || !svg) return null;
+      if (!svg.trimStart().startsWith('<svg')) return null;
+      return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    }
+
+    // 座位名：优先昵称（那是"人"的名字），没有就退回引擎的座位名。
+    function seatLabel(game, seat) {
+      const card = seatCard(game, seat.index);
+      return card?.nickname ?? seat.name;
     }
 
     // 这一手叫了多少 —— 开盅时显示被开的那一手。返回**纯文本**。
@@ -1491,6 +1234,16 @@
         return bid ? `超时判负（作废 ${bid}）` : '超时判负';
       }
       return bid ?? '—';
+    }
+
+    // 最近一条有判定的记录（开盅或超时）。只看一条，舞台不会随历史长度增长。
+    function lastSettledEvent(state) {
+      const history = Array.isArray(state.call_history) ? state.call_history : [];
+      for (let index = history.length - 1; index >= 0; index -= 1) {
+        const event = history[index];
+        if (isChallengeEvent(event) || isTimeoutEvent(event)) return event;
+      }
+      return null;
     }
 
     // 猜数结果 → 人话。未知结果原样回显（新游戏可以自己发明结果名）。
@@ -1583,7 +1336,7 @@
       return JSON.stringify(game.state ?? null);
     }
 
-    // ── 渲染：左栏 ──
+    // ── 左栏 ──
     function railSummary(game) {
       const state = game.state ?? {};
       const seats = seatsOf(state);
@@ -1592,11 +1345,11 @@
       if (seats.length) {
         const alive = seats.filter((seat) => !seat.out).length;
         parts.push(`${seats.length} 座 · ${alive} 人`);
-        // `Number(null)` 是 0：不判空的话，德州 waiting / showdown 的"轮到 座位 0"
-        // 会出现在左栏，而舞台那边一个座位都没点亮。
+        // `Number(null)` 是 0：不判空的话，德州 waiting / showdown 的"轮到
+        // 座位 0"会出现在左栏，而大厅那边一个座位都没点亮。
         const turnIndex = state.current_turn == null ? null : Number(state.current_turn);
         const turn = turnIndex == null ? null : seats.find((seat) => seat.index === turnIndex);
-        if (turn && !isFinished(state)) parts.push(`轮到 ${turn.name}`);
+        if (turn && !isFinished(state)) parts.push(`轮到 ${seatLabel(game, turn)}`);
       } else if (Array.isArray(state.guesses) || state.guess_count != null) {
         // 单人局没有座位可数，进度才是"这一局走到哪"的那一眼。
         const done = Array.isArray(state.guesses) ? state.guesses.length : state.guess_count;
@@ -1670,7 +1423,6 @@
       }
     }
 
-    // ── 渲染：舞台 ──
     function selectedGame() {
       if (view.selected == null) return null;
       return view.games.find((game) => String(game.session_id ?? '') === view.selected) ?? null;
@@ -1731,7 +1483,8 @@
       });
     }
 
-    function stageHead(game) {
+    // ── 大厅标题条 ──
+    function venueHead(game) {
       const state = game.state ?? {};
       const sid = String(game.session_id ?? '');
       const phase = phaseOf(state) ?? '?';
@@ -1749,12 +1502,10 @@
         meta.push(`<span data-ago="${observed.changedAt}">刚刚</span>有动作`);
       }
 
-      return `<div class="stage-head">
-      <span class="badge" style="--accent:${esc(accentOf(game))}">${esc(game.display_name ?? game.game_type ?? '?')}</span>
-      <span class="title">${esc(sid)}</span>
+      return `<span class="badge" style="--accent:${esc(accentOf(game))}">${esc(game.display_name ?? game.game_type ?? '?')}</span>
+      <span class="venue-title">${esc(sid)}</span>
       <span class="pill${done ? ' done' : ' live'}">${esc(phase)}</span>
-      <div class="stage-meta">${meta.map((item) => `<span>${item}</span>`).join('')}</div>
-    </div>`;
+      <span class="venue-meta">${meta.map((item) => `<span>${item}</span>`).join('')}</span>`;
     }
 
     // ── 牌面与骰面 ──
@@ -1763,7 +1514,7 @@
     //
     // - **牌**是 Unicode 扑克牌字符（U+1F0A1..U+1F0DE），这些码位在多数 Windows
     //   字体里没有字形，直接输出就是一排方框（"牌桌上全是豆腐块"的来源）。
-    //   所以解析出点数与花色，用文字 + CSS 自己画一张牌。
+    //   所以解析出点数与花色，自己画一张牌。
     // - **骰子**是 1–6 的整数。画成点数（而不是数字）纯粹因为它更快读：
     //   一眼数个几颗，不用把"6"在脑子里翻成骰面。
     const SUIT_GLYPHS = ['♠', '♥', '♦', '♣'];
@@ -1837,140 +1588,1632 @@
       6: [0, 2, 3, 5, 6, 8],
     };
 
-    function diceChip(face) {
-      const value = Number(face);
-      const pips = PIPS[value];
-      if (!pips) return `<span class="die plain">${esc(face)}</span>`;
-      const dots = Array.from(
-        { length: 9 },
-        (_, index) => `<i class="${pips.includes(index) ? 'on' : ''}"></i>`,
-      ).join('');
-      return `<span class="die" title="${esc(value)} 点">${dots}</span>`;
+    function pipsOf(face) {
+      return PIPS[Number(face)] ?? null;
     }
 
-    function seatFace(seat) {
-      if (Array.isArray(seat.cards) && seat.cards.length) {
-        return `<div class="cards">${seat.cards.map((card) => cardChip(card)).join('')}</div>`;
-      }
-      if (Array.isArray(seat.dice) && seat.dice.length) {
-        return `<div class="cards">${seat.dice.map((face) => diceChip(face)).join('')}</div>`;
-      }
-      // 遮挡：张数是公开信息，牌面不是。画几张牌背，观众仍看得出"手里还有货"。
-      const hidden = seat.cardCount || seat.diceCount;
-      if (hidden) {
-        const backs = Array.from({ length: hidden }, () => '<span class="card back"></span>').join('');
-        return `<div class="cards">${backs}</div>`;
-      }
-      return '';
+    // ── 场景 ──
+    //
+    // `buildScene` 是这一屏的**纯函数**形态：给定一局与开关，算出"画什么、
+    // 画在哪"，不碰 DOM、不碰 GPU。两个渲染器吃同一份，所以降级只是观感降级；
+    // `tools/verify-admin-ui.js` 也在没有浏览器的环境里直接跑它——排版与遮挡
+    // 是最容易悄悄坏掉的部分。
+
+    // 这一桌有几个座位。
+    //
+    // 三个来源，取最大的那个：引擎自报的 `capacity`（框架下发）、已经入场的
+    // 座位数、座位卡数。等待中的桌子要画出**空位**——只画已入场的人，屏幕上
+    // 就是一局已经开打的两人桌，而不是一张还差两个人的桌子。
+    function requestedSlotCount(game) {
+      const state = game.state ?? {};
+      const seats = seatsOf(state).length;
+      const capacity = Number(game.capacity);
+      const cards = rosterOf(game).length;
+      const declared = Number.isFinite(capacity) && capacity > 0 ? Math.floor(capacity) : 0;
+      return Math.max(seats, cards, declared);
     }
 
-    function renderSeats(game, state) {
+    function slotCount(game) {
+      return Math.min(VENUE_MAX_SLOTS, requestedSlotCount(game));
+    }
+
+    // 座位在椭圆上的位置：从正下方起，顺时针均分。
+    //
+    // 起点放正下方而不是正上方：下方离观众最近，是"主人位"，也正好避开顶部
+    // 标题条。
+    function seatLayout(count) {
+      const total = Math.min(VENUE_MAX_SLOTS, Math.max(0, Math.floor(Number(count) || 0)));
+      const out = [];
+      const cx = SCENE_W / 2;
+      const cy = SCENE_H / 2 + 6;
+      const rx = SCENE_W * 0.37;
+      const ry = SCENE_H * 0.34;
+      for (let index = 0; index < total; index += 1) {
+        const angle = Math.PI / 2 + (index * 2 * Math.PI) / total;
+        out.push({
+          index,
+          x: cx + Math.cos(angle) * rx,
+          y: cy + Math.sin(angle) * ry,
+          // 越靠下的座位越近：给一个 0.82–1 的缩放，前排略大。
+          scale: 0.82 + 0.18 * ((Math.sin(angle) + 1) / 2),
+        });
+      }
+      return out;
+    }
+
+    // 入场动画：每个座位从 0.6 缩到 1，带一点回弹。`t` 是入场后的毫秒数。
+    //
+    // 抽成函数是为了让"动画存在且有限"可验：`t >= duration` 时必须正好返回 1，
+    // 否则座位永远差一点点，永远停不下来。
+    function seatEntrance(t, delay) {
+      const duration = 420;
+      const local = (Number(t) || 0) - (Number(delay) || 0);
+      if (local <= 0) return 0;
+      if (local >= duration) return 1;
+      const x = local / duration - 1;
+      const eased = 1 + 2.7 * x * x * x + 1.7 * x * x;
+      return Math.max(0, eased);
+    }
+
+    // 轮到谁已经多久：只有本页**看到过**这次轮转才有起始时刻。
+    // 载入时就在思考的那一手不编一个数字出来——那会是错的。
+    function thinkingText(turnAt, now) {
+      if (turnAt == null) return '行动中';
+      const at = Number(turnAt);
+      if (!Number.isFinite(at)) return '行动中';
+      return `行动 ${Math.max(0, Math.round((now - at) / 1000))} 秒`;
+    }
+
+    // 一张场景。返回 `{items, camera, seats, focus, slots, finished}`。
+    //
+    // `items` 是画家序：后画的盖住先画的。
+    function buildScene(game) {
+      const state = game.state ?? {};
       const seats = seatsOf(state);
-      if (!seats.length) return '';
+      const slots = slotCount(game);
+      const slotsCapped = requestedSlotCount(game) > VENUE_MAX_SLOTS;
+      const layout = seatLayout(slots);
       const turn = state.current_turn == null ? null : Number(state.current_turn);
       const dealer = state.dealer == null ? null : Number(state.dealer);
-      // 轮到别人已经多久：只有本页**看到过**这次轮转才有起始时刻。
-      // 载入时就在思考的那一手不编一个数字出来——那会是错的。
-      const observed = view.observed.get(String(game.session_id ?? '')) ?? {};
+      const finished = isFinished(state);
+      const items = [];
+      const sceneSeats = [];
 
-      const cards = seats.map((seat) => {
-        const classes = ['seat'];
-        if (seat.index === turn && !isFinished(state)) classes.push('acting');
-        if (seat.out) classes.push('out');
-        if (seat.folded) classes.push('folded');
+      const cx = SCENE_W / 2;
+      const cy = SCENE_H / 2 + 6;
 
-        const tags = [];
-        if (seat.index === dealer) tags.push('<span class="tag dealer">庄</span>');
-        if (seat.allIn) tags.push('<span class="tag allin">全下</span>');
-        if (seat.folded) tags.push('<span class="tag">弃牌</span>');
-        else if (seat.out) tags.push('<span class="tag out">出局</span>');
+      // 1) 地板：一轮径向渐变 + 几条透视网格线。网格越远越淡，它不承载信息，
+      //    只回答"这是一个有纵深的空间"。
+      items.push({ kind: 'glow', id: 'floor', x: cx, y: SCENE_H * 0.62, rx: SCENE_W * 0.62, ry: SCENE_H * 0.52, color: '#12222e', alpha: 0.55 });
+      for (let index = -6; index <= 6; index += 1) {
+        const drift = index / 6;
+        items.push({
+          kind: 'line',
+          id: `grid:${index}`,
+          x1: cx + drift * SCENE_W * 0.16,
+          y1: SCENE_H * 0.30,
+          x2: cx + drift * SCENE_W * 0.78,
+          y2: SCENE_H,
+          width: 1,
+          color: '#25404f',
+          alpha: 0.10 + 0.16 * (1 - Math.abs(drift)),
+        });
+      }
 
-        const foot = [];
-        if (seat.stack != null) foot.push(`<span class="chips">${esc(seat.stack)}</span>`);
-        if (Number(seat.bet) > 0) foot.push(`<span class="bet">注 ${esc(seat.bet)}</span>`);
-        if (seat.index === turn && !isFinished(state)) {
-          foot.push(observed.turnAt != null
-            ? `<span class="thinking" data-since="${observed.turnAt}">行动中</span>`
-            : '<span class="thinking">行动中</span>');
-        }
+      // 2) 桌子：外沿阴影 → 桌沿 → 台面 → 内圈高光。四层叠出厚度。
+      const rx = SCENE_W * 0.29;
+      const ry = SCENE_H * 0.235;
+      items.push({ kind: 'ellipse', id: 'table-shadow', x: cx, y: cy + 16, rx: rx * 1.03, ry: ry * 1.03, fill: '#04070a', alpha: 0.55 });
+      items.push({ kind: 'ellipse', id: 'table-rim', x: cx, y: cy, rx, ry, fill: '#1b2b33', alpha: 1 });
+      items.push({ kind: 'ellipse', id: 'table-rail', x: cx, y: cy, rx: rx * 0.955, ry: ry * 0.94, fill: '#2a4150', alpha: 1 });
+      items.push({ kind: 'ellipse', id: 'table-felt', x: cx, y: cy, rx: rx * 0.9, ry: ry * 0.87, fill: 'var(--felt)', alpha: 1 });
+      items.push({ kind: 'glow', id: 'table-light', x: cx, y: cy - ry * 0.25, rx: rx * 0.8, ry: ry * 0.7, color: '#2f8f74', alpha: 0.35 });
 
-        // 编号用**引擎的那套**（0 起）：事件流里的文案就是"座位 0 加注到 8"，
-        // 页面自己从 1 数会让同一屏出现两套编号，观战时对不上。
-        return `<div class="${classes.join(' ')}" style="--seat:${esc(colorForSeat(seat.index))}">
-        <div class="seat-head"><span class="seat-no">${seat.index}</span>
-          <span class="seat-name">${esc(seat.name)}</span>${tags.join('')}</div>
-        ${seatFace(seat)}
-        <div class="seat-foot">${foot.join('')}</div>
-        ${seat.last ? `<div class="seat-last">${esc(seat.last)}</div>` : ''}
-      </div>`;
-      });
-
-      return `<div class="seats">${cards.join('')}</div>`;
-    }
-
-    function renderBoard(state) {
-      // 桌面中心只放"这一桌摆着的东西"：公共牌、底池。
-      // 叫数是另一个东西——它是**一个人的动作**，所以单独一条横幅，
-      // 不塞进同一个容器里跟着公共牌排版。
-      const center = [];
-
+      // 3) 桌面中央：认结构，不认游戏名。
       if (Array.isArray(state.board)) {
-        const cards = state.board.map((card) => cardChip(card)).join('');
-        const slots = Array.from(
-          { length: Math.max(0, BOARD_SLOTS - state.board.length) },
-          () => '<span class="empty-slot"></span>',
-        ).join('');
-        center.push(`<div>
-        <div class="center-label">公共牌</div>
-        <div class="cards">${cards}${slots}</div>
-      </div>`);
+        // 公共牌：五个位置固定，没发的画成空槽——"还差几张"是观战的一眼。
+        const cardW = 34;
+        const cardH = 48;
+        const gap = 8;
+        const total = BOARD_SLOTS * cardW + (BOARD_SLOTS - 1) * gap;
+        let x = cx - total / 2 + cardW / 2;
+        for (let index = 0; index < BOARD_SLOTS; index += 1) {
+          const card = state.board[index];
+          if (card == null) {
+            items.push({ kind: 'rect', id: 'board-slot', x, y: cy - 12, w: cardW, h: cardH, r: 5, fill: '#0d1b17', alpha: 0.5, stroke: '#2f4a41' });
+          } else {
+            const parts = cardParts(card);
+            items.push({
+              kind: 'card',
+              id: `card:board:${parts ? `${parts.rank}${parts.suit}` : card}`,
+              card,
+              x,
+              y: cy - 12,
+              w: cardW,
+              h: cardH,
+              alpha: 1,
+            });
+          }
+          x += cardW + gap;
+        }
       }
 
       if (Number(state.pot) > 0) {
-        const side = Array.isArray(state.pots) && state.pots.length > 1
-          ? `<div class="sub">${state.pots
-            .map((pot, index) => `${index === 0 ? '主池' : `边池 ${index}`} ${esc(pot.amount)}`)
-            .join(' · ')}</div>`
-          : '';
-        center.push(`<div>
-        <div class="center-label">底池</div>
-        <div class="pot">${esc(state.pot)}</div>${side}
-      </div>`);
+        const label = `底池 ${state.pot}`;
+        items.push({ kind: 'chips', id: 'pot-chips', x: cx - 44, y: cy + 40, r: 15, stack: 3, color: '#e3b341', alpha: 1 });
+        items.push({ kind: 'text', id: `text:${label}`, text: label, x: cx + 6, y: cy + 40, size: 14, color: '#f0dca8', align: 'left', weight: 600 });
+        // 有边池时把拆分也摆出来：只写总数会让观战方看不出池子里有几份、
+        // 谁有资格分——那是德州最需要一眼看清的事（027 的验收就写了"含边池"）。
+        if (Array.isArray(state.pots) && state.pots.length > 1) {
+          const parts = state.pots.map((pot, index) => `${index === 0 ? '主池' : `边池 ${index}`} ${pot.amount}`);
+          const line = parts.join(' · ');
+          items.push({ kind: 'text', id: `text:${line}`, text: line, x: cx + 6, y: cy + 58, size: 11, color: '#c9b98a', align: 'left' });
+        }
       }
 
-      const blocks = [];
-      if (center.length) blocks.push(`<div class="center">${center.join('')}</div>`);
-
-      // 当前叫数：谁叫的、叫了多少、相对场上骰子总数是多少。
-      // 那个分母是观战最需要的一眼——`3 个 4` 没有分母时判断不了像不像 bluff。
+      // 当前叫数：桌面中央的横幅。谁喊的、喊了多少、相对场上骰子总数是多少。
       if (state.current_call && typeof state.current_call === 'object') {
         const call = state.current_call;
-        const dice = seatsOf(state).reduce((total, seat) => total + seat.diceCount, 0);
-        const ratio = dice > 0 && Number(call.quantity) > 0
-          ? `场上 ${dice} 颗骰子 · 叫了 ${call.quantity}`
-          : '';
+        const who = call.player_name ?? (call.player != null ? `座位 ${Number(call.player)}` : '?');
+        const what = bidText(call) ?? '—';
+        const dice = seats.reduce((sum, seat) => sum + seat.diceCount, 0);
+        const ratio = dice > 0 && Number(call.quantity) > 0 ? `场上 ${dice} 颗` : '';
         // 留言的规范位置是 `last_message`（`current_call` 只有 player/quantity/face）；
         // `call.message` 留着兼容自己把留言塞进 current_call 的引擎。
         const sayText = call.message ?? (state.last_message || '');
-        blocks.push(`<div class="call">
-        <div class="who">${esc(call.player_name ?? (call.player != null ? `座位 ${Number(call.player)}` : '?'))} 喊</div>
-        <div class="what">${esc(bidText(call) ?? '—')}</div>
-        ${sayText ? `<div class="say">"${esc(sayText)}"</div>` : ''}
-        ${ratio ? `<div class="sub">${esc(ratio)}</div>` : ''}
-      </div>`);
-      } else if ('current_call' in state && state.current_call == null) {
+        items.push({ kind: 'text', id: `text:${who} 喊`, text: `${who} 喊`, x: cx, y: cy - 18, size: 13, color: '#9fb3c4', align: 'center' });
+        items.push({ kind: 'text', id: `text:${what}`, text: what, x: cx, y: cy + 6, size: 25, color: '#ffffff', align: 'center', weight: 700 });
+        if (ratio) {
+          items.push({ kind: 'text', id: `text:${ratio}`, text: ratio, x: cx, y: cy + 28, size: 11, color: '#7fd0b4', align: 'center' });
+        }
+        if (sayText) {
+          items.push({ kind: 'text', id: `text:say:${sayText}`, text: `"${sayText}"`, x: cx, y: cy + 46, size: 12, color: '#c9d6e2', align: 'center' });
+        }
+      } else if ('current_call' in state && state.current_call == null && slots > 0) {
         // 已结束的局没有"当前叫数"可言：那一手是被开盅或超时清掉的。
         // 这时写"还没有人叫"是在屏幕上造一个假事实。
-        const note = isFinished(state) ? '本轮已结束' : '还没有人叫';
-        blocks.push(`<div class="center"><div>
-        <div class="center-label">当前叫数</div><div class="sub">${esc(note)}</div></div></div>`);
+        const note = finished ? '本轮已结束' : '等待叫数';
+        items.push({ kind: 'text', id: `text:${note}`, text: note, x: cx, y: cy, size: 13, color: '#6f8b80', align: 'center' });
       }
 
-      return blocks.join('');
+      // 舞台公共区也要能读到最近一次开盅 / 超时判定，不只放在 HTML 信息层。
+      const settled = lastSettledEvent(state);
+      if (settled != null) {
+        const settledText = describeHistoryEvent(settled);
+        items.push({
+          kind: 'text',
+          id: `text:settled:${settledText}`,
+          text: settledText,
+          x: cx,
+          y: cy + 70,
+          size: 13,
+          color: '#e3b341',
+          align: 'center',
+          weight: 600,
+        });
+      }
+
+      // 4) 座位：空位与真人两种。
+      for (const slot of layout) {
+        const seat = seats[slot.index] ?? null;
+        const card = seatCard(game, slot.index);
+        const rgb = seatRgb(slot.index);
+        const color = `rgb(${rgb[0]} ${rgb[1]} ${rgb[2]})`;
+        const active = seat != null && slot.index === turn && !finished;
+
+        if (seat == null) {
+          // 空位：虚线圈 + "等待入场"。等待中的桌子看起来才像大厅。
+          items.push({ kind: 'ring', id: `empty-ring:${slot.scale.toFixed(2)}`, x: slot.x, y: slot.y - 12, r: 33 * slot.scale, color: '#31465a', alpha: 0.7, dash: true });
+          items.push({ kind: 'text', id: 'text:等待入场', text: '等待入场', x: slot.x, y: slot.y - 12, size: 12, color: '#4d6478', align: 'center' });
+          sceneSeats.push({ index: slot.index, empty: true, x: slot.x, y: slot.y, active: false, label: '空位' });
+          continue;
+        }
+
+        const label = seatLabel(game, seat);
+
+        // 台面投影：座位"坐在桌边"，所以给一枚落在桌面上的影子。
+        items.push({ kind: 'glow', id: `seat-shadow:${slot.scale.toFixed(2)}`, x: slot.x, y: slot.y + 30 * slot.scale, rx: 30 * slot.scale, ry: 9 * slot.scale, color: '#000000', alpha: 0.45 });
+
+        if (active) {
+          // 当前行动者：一圈光晕 + 更亮的头像环。镜头也会靠过去。
+          items.push({ kind: 'glow', id: `seat-halo:${color}:${slot.scale.toFixed(2)}`, x: slot.x, y: slot.y - 12, rx: 74 * slot.scale, ry: 74 * slot.scale, color, alpha: 0.5 });
+        }
+
+        const uri = avatarUri(card?.avatar);
+        if (uri) {
+          items.push({
+            kind: 'avatar',
+            id: `avatar:${slot.index}:${slot.scale.toFixed(2)}:${card.avatar}`,
+            avatar: uri,
+            label,
+            color,
+            x: slot.x,
+            y: slot.y - 12,
+            r: 31 * slot.scale,
+            alpha: seat.out ? 0.45 : 1,
+          });
+        } else {
+          // 没有头像（老录制 / 单人局）：画一枚按座位号配色的首字母章。
+          items.push({ kind: 'circle', id: `face:${slot.index}:${slot.scale.toFixed(2)}`, x: slot.x, y: slot.y - 12, r: 31 * slot.scale, fill: color, alpha: seat.out ? 0.35 : 0.85 });
+          items.push({
+            kind: 'text',
+            id: `text:initial:${label}:${slot.scale.toFixed(2)}`,
+            text: initialOf(label),
+            x: slot.x,
+            y: slot.y - 12,
+            size: 24 * slot.scale,
+            color: '#0b1016',
+            align: 'center',
+            weight: 700,
+          });
+        }
+        // 头像环：行动者加粗发亮，出局者变暗。
+        items.push({
+          kind: 'ring',
+          id: `ring:${active ? 3 : 2}:${seat.out ? 1 : 0}:${slot.scale.toFixed(2)}`,
+          x: slot.x,
+          y: slot.y - 12,
+          r: 33 * slot.scale,
+          color: active ? color : seat.out ? '#2b3a49' : '#33485c',
+          alpha: seat.out ? 0.5 : 1,
+          width: active ? 3 : 2,
+        });
+
+        // 昵称牌：昵称在上、副行在下。副行只放引擎真的给出来的东西
+        // （筹码、下注、骰子张数），没有就留空——不编。
+        const plateW = 108 * slot.scale;
+        const plateH = 30 * slot.scale;
+        const plateY = slot.y + 30 * slot.scale;
+        items.push({
+          kind: 'rect',
+          id: `plate:${active ? 1 : 0}:${seat.out ? 1 : 0}:${slot.scale.toFixed(2)}`,
+          x: slot.x,
+          y: plateY,
+          w: plateW,
+          h: plateH,
+          r: 8,
+          fill: active ? '#1d3348' : '#141f2a',
+          alpha: seat.out ? 0.6 : 0.95,
+          stroke: active ? color : '#26384a',
+        });
+        items.push({
+          kind: 'text',
+          id: `text:name:${label}:${active ? 1 : 0}:${slot.scale.toFixed(2)}`,
+          text: fitSeatLabel(label),
+          x: slot.x,
+          y: plateY - 6 * slot.scale,
+          size: 12 * slot.scale,
+          color: active ? '#ffffff' : '#c3d1de',
+          align: 'center',
+          weight: 600,
+        });
+
+        // 筹码堆和骰盅是座位卡的空间化装饰：筹码栈高度有上限（1–5 层），
+        // 不随 UI 里的数值无限增长；没有筹码 / 没有骰子的座位不画空物件。
+        const stack = Number(seat.stack);
+        if (Number.isFinite(stack) && stack > 0) {
+          const chipStack = Math.min(5, Math.max(1, Math.ceil(stack / 100)));
+          items.push({
+            kind: 'chips',
+            id: `chips:seat:${slot.index}:${chipStack}:${slot.scale.toFixed(2)}`,
+            x: slot.x - 45 * slot.scale,
+            y: slot.y - 8 * slot.scale,
+            r: 7 * slot.scale,
+            stack: chipStack,
+            color: '#e3b341',
+            alpha: 0.95,
+          });
+        }
+        if (Number(seat.diceCount) > 0) {
+          items.push({
+            kind: 'cup',
+            id: `cup:seat:${slot.index}:${seat.diceCount}:${slot.scale.toFixed(2)}`,
+            x: slot.x + 45 * slot.scale,
+            y: slot.y - 8 * slot.scale,
+            r: 10 * slot.scale,
+            color: '#6f8a9a',
+            alpha: seat.out ? 0.45 : 1,
+          });
+        }
+
+        const sub = seatSubline(seat);
+        if (sub.length) {
+          // 副行用"·"连起来：同一行的信息，读起来是一句，不是三句。
+          const line = sub.join(' · ');
+          // 字号写进 id：图集按 id 去重，而同桌两行的副行可以一字不差
+          // （每人都剩"3 颗"）。不带字号时后排会共用前排的格子，GPU 路径上
+          // 被按前排大小绘制或裁掉，Canvas2D 却是对的。
+          const subSize = 10 * slot.scale;
+          items.push({
+            kind: 'text',
+            id: `text:sub:${line}:${subSize.toFixed(2)}`,
+            text: line,
+            x: slot.x,
+            y: plateY + 9 * slot.scale,
+            size: subSize,
+            color: '#8ea3b6',
+            align: 'center',
+          });
+        }
+
+        // 座位标记：庄 / 全下 / 弃牌 / 出局
+        const tags = [];
+        if (slot.index === dealer) tags.push('庄');
+        if (seat.allIn) tags.push('全下');
+        if (seat.folded) tags.push('弃牌');
+        else if (seat.out) tags.push('出局');
+        if (tags.length) {
+          const tagText = tags.join(' ');
+          // 与副行同理：两张座位卡可以都是"全下"，字号必须进 id。
+          const tagSize = 9 * slot.scale;
+          items.push({
+            kind: 'text',
+            id: `text:tag:${tagText}:${tagSize.toFixed(2)}`,
+            text: tagText,
+            x: slot.x + plateW / 2 - 4,
+            y: plateY - 6 * slot.scale,
+            size: tagSize,
+            color: seat.out ? '#6b7d8d' : seat.allIn ? '#f0a45b' : '#7fd0b4',
+            align: 'right',
+            weight: 600,
+          });
+        }
+
+        // 行动者思考了多久：铭牌下方一行。旧版是 HTML 的 `data-since`，由
+        // `tick()` 每秒改文本；画布上同样由 `tick()` 改这一项的 `text` 与 `id`
+        // 后重绘。未观察到轮转时只写「行动中」，不编秒数。
+        if (active) {
+          const observed = view.observed.get(String(game.session_id ?? '')) ?? {};
+          const rawTurnAt = observed.turnAt;
+          const turnAt = rawTurnAt == null || !Number.isFinite(Number(rawTurnAt)) ? null : Number(rawTurnAt);
+          const think = thinkingText(turnAt, nowMs());
+          const thinkSize = 10 * slot.scale;
+          items.push({
+            kind: 'text',
+            id: `text:thinking:${slot.index}:${thinkSize.toFixed(2)}:${think}`,
+            text: think,
+            thinking: { slot: slot.index, size: thinkSize, since: turnAt },
+            x: slot.x,
+            y: plateY + plateH + 9 * slot.scale,
+            size: thinkSize,
+            color,
+            align: 'center',
+            weight: 600,
+          });
+        }
+
+        // 手牌 / 骰子：画在座位内侧（朝桌子那边）。
+        const towardCenter = slot.y < cy ? 1 : -1;
+        const handY = slot.y + towardCenter * 46 * slot.scale;
+        if (Array.isArray(seat.cards) && seat.cards.length) {
+          drawHand(items, seat.cards, slot.x, handY, 'card');
+        } else if (Array.isArray(seat.dice) && seat.dice.length) {
+          drawHand(items, seat.dice, slot.x, handY, 'die');
+        } else {
+          // 遮挡：张数是公开信息，牌面不是。画几张牌背，观众仍看得出"手里还有货"。
+          const hidden = seat.cardCount || seat.diceCount;
+          if (hidden) drawBacks(items, hidden, slot.x, handY);
+        }
+
+        sceneSeats.push({
+          index: slot.index,
+          empty: false,
+          x: slot.x,
+          y: slot.y,
+          active,
+          out: seat.out,
+          label,
+          nickname: card?.nickname ?? null,
+          color,
+        });
+      }
+
+      // 5) 单人局（没有座位）：把进度搬进大厅，别让大厅空着。
+      if (!slots) {
+        const guessCount = Array.isArray(state.guesses) ? state.guesses.length : Number(state.guess_count ?? 0);
+        const progress = state.max_attempts ? `${guessCount}/${state.max_attempts}` : `${guessCount}`;
+        items.push({ kind: 'text', id: 'text:solo-title', text: '单人局', x: cx, y: cy - 34, size: 13, color: '#8ea3b6', align: 'center' });
+        items.push({ kind: 'text', id: `text:solo-progress:${progress}`, text: progress, x: cx, y: cy, size: 34, color: '#ffffff', align: 'center', weight: 700 });
+        if (state.min != null && state.max != null) {
+          const range = `范围 ${state.min} – ${state.max}`;
+          items.push({ kind: 'text', id: `text:${range}`, text: range, x: cx, y: cy + 30, size: 12, color: '#7fd0b4', align: 'center' });
+        }
+        if (Array.isArray(state.guesses) && state.guesses.length) {
+          const last = state.guesses[state.guesses.length - 1];
+          const line = `${last.number} → ${hintOf(last.result)}`;
+          items.push({ kind: 'text', id: `text:last-guess:${line}`, text: line, x: cx, y: cy + 52, size: 15, color: '#e8eef4', align: 'center', weight: 600 });
+        }
+      }
+
+      // 镜头：整桌居中；有人行动时朝他挪一点并推近。
+      //
+      // 推近之后必须**把镜头夹回场景内**：视野变小了，还按原样朝座位平移，边上
+      // 那两张座位卡就会被挤出画布（4 人桌最明显——座位在左右两端，平移 0.16
+      // 正好把左边那张推掉半个）。夹取范围由"缩放后的可见半宽/半高"决定。
+      const focusSeat = sceneSeats.find((seat) => seat.active) ?? null;
+      const zoom = focusSeat == null ? 1 : 1.06;
+      const halfW = SCENE_W / 2 / zoom;
+      const halfH = SCENE_H / 2 / zoom;
+      const clampAxis = (value, half, span) => Math.min(span - half, Math.max(half, value));
+      const camera = {
+        x: clampAxis(focusSeat == null ? cx : cx + (focusSeat.x - cx) * 0.16, halfW, SCENE_W),
+        y: clampAxis(focusSeat == null ? cy : cy + (focusSeat.y - cy) * 0.14, halfH, SCENE_H),
+        zoom,
+      };
+
+      return { items, camera, seats: sceneSeats, focus: focusSeat, slots, slotsCapped, finished };
     }
 
-    // 搜索范围条。只用到 `min` / `max` 与历史里的数字，不看结果名的含义——
-    // 所以任何"在区间里找点什么"的引擎都能直接用它。
+    // 座位副行：筹码 / 下注 / 手牌张数 / 骰子张数。只写引擎给出来的。
+    function seatSubline(seat) {
+      const parts = [];
+      if (seat.stack != null) parts.push(String(seat.stack));
+      if (Number(seat.bet) > 0) parts.push(`注 ${seat.bet}`);
+      if (seat.cardCount) parts.push(`${seat.cardCount} 张`);
+      if (seat.diceCount) parts.push(`${seat.diceCount} 颗`);
+      if (seat.last) parts.push(String(seat.last));
+      return parts;
+    }
+
+    function initialOf(label) {
+      const text = String(label ?? '').trim();
+      if (!text) return '?';
+      return [...text][0].toUpperCase();
+    }
+
+    // 昵称牌宽固定，24 个全角字符不能原样塞进 108px。buildScene 是纯函数、不能
+    // 读 DOM 去 measureText，所以按全角 1、半角 0.58 的显示宽度估算，放不下时
+    // 截断并以省略号收尾；完整昵称仍保留在 sceneSeats.label 与图例信息里。
+    function fitSeatLabel(label, maxUnits = 7.2) {
+      const text = String(label ?? '');
+      const units = (ch) => (ch.codePointAt(0) > 0x2e7f ? 1 : 0.58);
+      if ([...text].reduce((sum, ch) => sum + units(ch), 0) <= maxUnits) return text;
+      let shown = '';
+      let used = 0;
+      for (const ch of text) {
+        const width = units(ch);
+        if (used + width > maxUnits - 0.8) break;
+        shown += ch;
+        used += width;
+      }
+      return `${shown}…`;
+    }
+
+    // 一手牌 / 一把骰子：以座位为中心横排。
+    function drawHand(items, values, x, y, kind) {
+      const size = kind === 'die' ? 20 : 22;
+      const gap = 3;
+      const total = values.length * size + (values.length - 1) * gap;
+      let cursor = x - total / 2 + size / 2;
+      for (const value of values) {
+        if (kind === 'die') {
+          items.push({ kind: 'die', id: `die:${Number(value)}`, face: Number(value), x: cursor, y, r: size / 2, alpha: 1 });
+        } else {
+          const parts = cardParts(value);
+          items.push({
+            kind: 'card',
+            id: `card:hand:${parts ? `${parts.rank}${parts.suit}` : String(value)}`,
+            card: value,
+            x: cursor,
+            y,
+            w: size,
+            h: size * 1.4,
+            alpha: 1,
+          });
+        }
+        cursor += size + gap;
+      }
+    }
+
+    // 牌背：张数是公开的，牌面不是。
+    function drawBacks(items, count, x, y) {
+      const size = 20;
+      const gap = 3;
+      const shown = Math.min(Number(count) || 0, 8);
+      const total = shown * size + (shown - 1) * gap;
+      let cursor = x - total / 2 + size / 2;
+      for (let index = 0; index < shown; index += 1) {
+        items.push({ kind: 'card', id: 'card:back', card: null, x: cursor, y, w: size, h: size * 1.4, back: true, alpha: 1 });
+        cursor += size + gap;
+      }
+    }
+
+    // 变化签名：`state` + 座位卡。**不含遮挡开关**——那是本地视角，不是对局动了。
+    //
+    // 观测管线（`observe`）用它算"这一局刚才有没有动作"：把遮挡开关算进去的话，
+    // 转播时手一抖就会在左栏给整桌人凭空记一次"刚有动作"。
+    function changeSignature(game) {
+      return `${String(game.session_id ?? '')}|${signOf(game)}|${JSON.stringify(rosterOf(game))}`;
+    }
+
+    // 场景签名：状态 + 座位卡 + 遮挡开关 + 座位数。
+    // 少一项的表现是"某个开关拨了但画面没变"。
+    function sceneSignature(game) {
+      return [
+        String(game.session_id ?? ''),
+        signOf(game),
+        JSON.stringify(rosterOf(game)),
+        view.secrets ? 1 : 0,
+        Number(game.capacity) || 0,
+      ].join('|');
+    }
+
+    // ── 渲染器 ──
+    //
+    // 两个后端、一份输入（`buildScene` 的 items）与一份图集（`bakeAtlas`）：
+    // 文字、牌、骰子、头像先在 2D 画布里画一次，再当贴图用。WebGPU 用实例化
+    // 四边形，Canvas2D 用 drawImage 按同一组矩形取图集。只有不入图集的线段
+    // 由 Canvas2D 直接画。
+
+    const venue = {
+      canvas: null,
+      ctx2d: null,
+      gpu: null,
+      scene: null,
+      camera: { x: SCENE_W / 2, y: SCENE_H / 2, zoom: 1 },
+      target: { x: SCENE_W / 2, y: SCENE_H / 2, zoom: 1 },
+      // 每个座位的入场时刻：第一次被画出来时记一次，用来做缩放动画。
+      bornAt: new Map(),
+      avatarCache: new Map(),
+      // 上一次烘焙的图集，与它对应那份 item id 串。`atlasKey` 决定要不要重烘，
+      // `atlas` 的身份决定要不要重传——两者条件不同，缺一个就会出现"烘了但没上屏"。
+      atlas: null,
+      atlasKey: null,
+      frame: null,
+      width: 1,
+      height: 1,
+      dpr: 1,
+      status: 'init',
+      // 单飞绘制：同一时刻只有一条绘制链，generation 每次重绘请求都递增。
+      // await 回来发现 generation 变了，就丢弃旧结果，由循环画最新一份场景。
+      generation: 0,
+      painting: false,
+      paintPromise: null,
+    };
+
+    const SHADER = `
+      // uniform 地址空间里 vec4f 按 16 字节对齐：把它放在 vec2f 后面会跳到偏移
+      // 16，而 JS 若按顺序写就错开一半——着色器读到的是另一份数据，画面退化成
+      // 全零点。成员顺序与 cameraUniform() 的写入顺序必须逐字节对齐。
+      struct Camera {
+        view: vec2f,        // 偏移 0：视图中心（场景坐标）
+        screen: vec2f,      // 偏移 8：画布像素尺寸
+        params: vec4f,      // 偏移 16：x = 缩放
+      };
+      @group(0) @binding(0) var<uniform> cam: Camera;
+      @group(0) @binding(1) var tex: texture_2d<f32>;
+      @group(0) @binding(2) var samp: sampler;
+
+      // 每个 location 都必须由 vertex layout 提供：着色器里多声明一个，管线校验就
+      // 直接失败（画面只剩清屏色），而这个失败在页面上看起来像"没有 GPU"。
+      struct Instance {
+        @location(0) center: vec2f,
+        @location(1) size: vec2f,
+        @location(2) uv: vec4f,
+        @location(3) color: vec4f,
+        @location(4) rot: f32,
+      };
+
+      struct Out {
+        @builtin(position) pos: vec4f,
+        @location(0) uv: vec2f,
+        @location(1) color: vec4f,
+      };
+
+      @vertex
+      fn vs(in: Instance, @builtin(vertex_index) vi: u32) -> Out {
+        var corners = array<vec2f, 6>(
+          vec2f(-0.5, -0.5), vec2f(0.5, -0.5), vec2f(-0.5, 0.5),
+          vec2f(-0.5, 0.5), vec2f(0.5, -0.5), vec2f(0.5, 0.5),
+        );
+        let corner = corners[vi];
+        var local = corner * in.size;
+        let s = sin(in.rot);
+        let c = cos(in.rot);
+        local = vec2f(local.x * c - local.y * s, local.x * s + local.y * c);
+        // 相机：先平移到视图中心，再缩放，最后落到屏幕像素。
+        let half = cam.screen * 0.5;
+        let world = half + (in.center + local - cam.view) * cam.params.x;
+        var out: Out;
+        out.pos = vec4f(world.x / half.x - 1.0, 1.0 - world.y / half.y, 0.0, 1.0);
+        let quad = corner + vec2f(0.5, 0.5);
+        out.uv = in.uv.xy + quad * in.uv.zw;
+        out.color = in.color;
+        return out;
+      }
+
+      @fragment
+      fn fs(in: Out) -> @location(0) vec4f {
+        let sample = textureSample(tex, samp, in.uv);
+        return sample * in.color;
+      }
+    `;
+
+    // 起一个 WebGPU 后端。任何一步失败都返回 null，由调用方退到 Canvas2D——
+    // 观战页在"没有 GPU"的机器上必须照样能看。
+    //
+    // **整个函数体只有一层 try**：不光是取适配器/设备，`getContext('webgpu')`、
+    // `configure`（设备丢失时抛 OperationError）、`createRenderPipeline`、
+    // `popErrorScope`（可能拒绝）都可能在拿到设备之后才失败。漏掉任何一步，
+    // 拒绝就会一路逃出 `paintScene`，画布停在空白——正是"初始化失败要退回
+    // Canvas2D"要挡的事。
+    async function startGpu(canvas) {
+      try {
+        if (!navigator.gpu) return null;
+        const adapter = await navigator.gpu.requestAdapter();
+        if (adapter == null) return null;
+        const device = await adapter.requestDevice();
+        const context = canvas.getContext('webgpu');
+        if (context == null) return null;
+        const format = navigator.gpu.getPreferredCanvasFormat();
+        context.configure({ device, format, alphaMode: 'opaque' });
+
+        // 管线是"编译期"错误最容易藏身的地方：着色器与 vertex layout 对不上时
+        // `createRenderPipeline` 返回一个无效对象，之后的 draw 全部被拒，而页面
+        // 什么都看不出来。用 validation scope 把它变成一次显式的失败。
+        device.pushErrorScope('validation');
+        const module = device.createShaderModule({ code: SHADER });
+        const pipeline = device.createRenderPipeline({
+          layout: 'auto',
+          vertex: {
+            module,
+            entryPoint: 'vs',
+            buffers: [{
+              arrayStride: 64,
+              stepMode: 'instance',
+              attributes: [
+                { shaderLocation: 0, offset: 0, format: 'float32x2' },
+                { shaderLocation: 1, offset: 8, format: 'float32x2' },
+                { shaderLocation: 2, offset: 16, format: 'float32x4' },
+                { shaderLocation: 3, offset: 32, format: 'float32x4' },
+                { shaderLocation: 4, offset: 48, format: 'float32' },
+              ],
+            }],
+          },
+          fragment: {
+            module,
+            entryPoint: 'fs',
+            targets: [{
+              format,
+              blend: {
+                color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+                alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+              },
+            }],
+          },
+          primitive: { topology: 'triangle-list' },
+        });
+
+        const error = await device.popErrorScope();
+        if (error != null) {
+          // 管线没建起来：退回 Canvas2D，而不是留一块只会清屏的画布。
+          return null;
+        }
+
+        const uniform = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+        const backend = { device, context, format, pipeline, uniform, sampler, texture: null, textureWidth: 0, textureHeight: 0, atlas: null, bindGroup: null, instanceBuffer: null, capacity: 0 };
+        watchGpuDevice(backend);
+        return backend;
+      } catch (error) {
+        console.warn('WebGPU 初始化失败，退回 Canvas2D', error);
+        return null;
+      }
+    }
+
+    // 设备丢失与 uncaptured error 都不会被同步 try/catch 看见。它们是同一类
+    // 后端失效：只要还是当前 backend，就汇入 failOverFromGpu。
+    function watchGpuDevice(gpu) {
+      const device = gpu.device;
+      const fail = (error) => {
+        if (venue.gpu !== gpu) return;
+        void failOverFromGpu(error);
+      };
+      if (device.lost != null && typeof device.lost.then === 'function') {
+        device.lost.then(
+          (info) => fail(new Error(`WebGPU 设备丢失: ${info?.message ?? 'unknown'}`)),
+          (error) => fail(error),
+        );
+      }
+      const onUncaptured = (event) => {
+        if (event != null && typeof event.preventDefault === 'function') event.preventDefault();
+        fail(new Error(`WebGPU 未捕获错误: ${event?.error?.message ?? 'unknown'}`));
+      };
+      if (typeof device.addEventListener === 'function') {
+        device.addEventListener('uncapturederror', onUncaptured);
+      } else if ('onuncapturederror' in device) {
+        device.onuncapturederror = onUncaptured;
+      }
+    }
+
+    // 把一段 SVG 变成可用的位图。失败（坏图、被浏览器拒绝）返回 null，
+    // 调用方退回首字母章——一枚画坏的头像不该把整张桌子弄空。
+    async function loadAvatar(uri) {
+      try {
+        const image = new Image();
+        image.decoding = 'async';
+        const loaded = new Promise((resolve, reject) => {
+          image.addEventListener('load', () => resolve(image), { once: true });
+          image.addEventListener('error', () => reject(new Error('bad image')), { once: true });
+        });
+        image.src = uri;
+        const ready = await loaded;
+        return await createImageBitmap(ready, { resizeWidth: 128, resizeHeight: 128, resizeQuality: 'high' });
+      } catch {
+        return null;
+      }
+    }
+
+    // 图集烘焙。
+    //
+    // 每个 item 先按自己的尺寸画进一张离屏画布，记下它在图集里的矩形。相同
+    // `id` 只烘一次——八张牌背、六个骰面都是同一份贴图。
+    async function bakeAtlas(items) {
+      const bake = document.createElement('canvas');
+      const probe = bake.getContext('2d');
+      if (probe == null) return null;
+
+      const rects = new Map();
+      // 先量一遍：排版要知道每张图多大。
+      for (const item of items) {
+        if (rects.has(item.id)) continue;
+        const box = measureItem(probe, item);
+        if (box == null) continue;
+        rects.set(item.id, { w: Math.ceil(box.w), h: Math.ceil(box.h) });
+      }
+
+      // 简单货架式排版。观战页最多显示 32 席（内置引擎的大话骰上限 16、德州 8），
+      // 每人一张头像、一块牌子，再加公共牌与骰面——2048 宽足够。
+      const MAX = ATLAS_WIDTH;
+      let x = 0;
+      let y = 0;
+      let shelf = 0;
+      for (const box of rects.values()) {
+        if (x + box.w > MAX) {
+          x = 0;
+          y += shelf + 2;
+          shelf = 0;
+        }
+        box.x = x;
+        box.y = y;
+        x += box.w + 2;
+        shelf = Math.max(shelf, box.h);
+      }
+      bake.width = MAX;
+      bake.height = Math.max(1, Math.min(MAX, y + shelf + 2));
+      const painter = bake.getContext('2d');
+      if (painter == null) return null;
+
+      for (const item of items) {
+        const box = rects.get(item.id);
+        if (box == null || box.drawn) continue;
+        box.drawn = true;
+        if (item.kind === 'avatar') {
+          // 只有**成功**的位图才进缓存：把 null 也存进去，一次瞬时解码失败就会让
+          // 这个头像在页面余下的生命周期里永远是首字母章，而它本来下次就能画出来。
+          if (!venue.avatarCache.has(item.avatar)) {
+            const bitmap = await loadAvatar(item.avatar);
+            if (bitmap != null) venue.avatarCache.set(item.avatar, bitmap);
+          }
+          paintAvatar(painter, box, venue.avatarCache.get(item.avatar), item.alpha, item.label, item.color);
+        } else {
+          paintItem(painter, box, item);
+        }
+      }
+      return { canvas: bake, rects };
+    }
+
+    // 一项在图集里占多大。`null` 表示这一项画不出来（忽略它）。
+    function measureItem(ctx, item) {
+      switch (item.kind) {
+        case 'ellipse':
+          return { w: Math.max(1, item.rx * 2), h: Math.max(1, item.ry * 2) };
+        case 'circle':
+          return { w: Math.max(1, item.r * 2), h: Math.max(1, item.r * 2) };
+        case 'glow':
+          return { w: Math.max(1, item.rx * 2), h: Math.max(1, item.ry * 2) };
+        case 'ring':
+          return { w: Math.max(1, item.r * 2 + 8), h: Math.max(1, item.r * 2 + 8) };
+        case 'rect':
+          return { w: Math.max(1, item.w), h: Math.max(1, item.h) };
+        case 'card':
+          return { w: Math.max(1, item.w), h: Math.max(1, item.h) };
+        case 'die':
+          return { w: Math.max(1, item.r * 2), h: Math.max(1, item.r * 2) };
+        case 'cup':
+          return { w: Math.max(1, item.r * 2), h: Math.max(1, item.r * 2.4) };
+        case 'chips':
+          return { w: Math.max(1, item.r * 2 + 4), h: Math.max(1, item.r * 2 + (item.stack ?? 1) * 4 + 6) };
+        case 'avatar':
+          return { w: Math.max(1, item.r * 2), h: Math.max(1, item.r * 2) };
+        case 'text': {
+          ctx.font = `${item.weight ?? 400} ${item.size}px sans-serif`;
+          const width = ctx.measureText(String(item.text ?? '')).width;
+          return { w: Math.max(8, Math.min(width + 4, ATLAS_WIDTH - 4)), h: Math.max(8, item.size * 1.5) };
+        }
+        default:
+          return null;
+      }
+    }
+
+    function paintAvatar(ctx, box, bitmap, alpha, label, color) {
+      const size = Math.min(box.w, box.h);
+      ctx.save();
+      // 出局玩家的头像半透明。透明度**必须**在这里设：头像不走 `paintItem`，
+      // 图集烘焙走的是这个函数，不设的话 GPU 路径画出满不透明的头像，而
+      // Canvas2D 路径是 0.45——同一份场景在两条路径上不一样。
+      ctx.globalAlpha = alpha == null ? 1 : alpha;
+      ctx.beginPath();
+      ctx.arc(box.x + size / 2, box.y + size / 2, size / 2 - 0.5, 0, Math.PI * 2);
+      ctx.closePath();
+      ctx.clip();
+      ctx.fillStyle = '#101a24';
+      ctx.fillRect(box.x, box.y, size, size);
+      if (bitmap != null) {
+        ctx.drawImage(bitmap, box.x, box.y, size, size);
+      } else {
+        // 位图解码失败时不能留下无字暗章：用昵称首字母兜底，和没有头像字符串的路径一致。
+        ctx.fillStyle = color ?? '#c3d1de';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = `700 ${Math.round(size * 0.48)}px sans-serif`;
+        ctx.fillText(initialOf(label ?? ''), box.x + size / 2, box.y + size / 2);
+      }
+      ctx.restore();
+    }
+
+    // 把一个 item 画进它的格子。WebGPU 烘焙与 Canvas2D 直画共用这一份，
+    // 两边画出来的东西必须一致——否则"有没有 GPU"就变成了两种页面。
+    function paintItem(ctx, box, item) {
+      const alpha = item.alpha == null ? 1 : item.alpha;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      switch (item.kind) {
+        case 'ellipse': {
+          ctx.fillStyle = resolveColor(item.fill);
+          ctx.beginPath();
+          ctx.ellipse(box.x + box.w / 2, box.y + box.h / 2, Math.max(0.5, item.rx), Math.max(0.5, item.ry), 0, 0, Math.PI * 2);
+          ctx.fill();
+          break;
+        }
+        case 'circle': {
+          ctx.fillStyle = resolveColor(item.fill);
+          ctx.beginPath();
+          ctx.arc(box.x + box.w / 2, box.y + box.h / 2, Math.max(0.5, item.r), 0, Math.PI * 2);
+          ctx.fill();
+          break;
+        }
+        case 'glow': {
+          const gx = box.x + box.w / 2;
+          const gy = box.y + box.h / 2;
+          const gradient = ctx.createRadialGradient(gx, gy, 0, gx, gy, Math.max(1, Math.max(item.rx, item.ry)));
+          const color = resolveColor(item.color);
+          gradient.addColorStop(0, hexToRgba(color, 1));
+          gradient.addColorStop(1, hexToRgba(color, 0));
+          ctx.fillStyle = gradient;
+          ctx.beginPath();
+          ctx.ellipse(gx, gy, Math.max(0.5, item.rx), Math.max(0.5, item.ry), 0, 0, Math.PI * 2);
+          ctx.fill();
+          break;
+        }
+        case 'ring': {
+          ctx.strokeStyle = resolveColor(item.color);
+          ctx.lineWidth = item.width ?? 2;
+          if (item.dash) ctx.setLineDash([5, 5]);
+          ctx.beginPath();
+          ctx.arc(box.x + box.w / 2, box.y + box.h / 2, Math.max(0.5, item.r), 0, Math.PI * 2);
+          ctx.stroke();
+          break;
+        }
+        case 'rect': {
+          const radius = Math.min(item.r ?? 0, Math.min(item.w, item.h) / 2);
+          ctx.fillStyle = resolveColor(item.fill);
+          roundRect(ctx, box.x, box.y, item.w, item.h, radius);
+          ctx.fill();
+          if (item.stroke) {
+            ctx.strokeStyle = resolveColor(item.stroke);
+            ctx.lineWidth = 1;
+            roundRect(ctx, box.x + 0.5, box.y + 0.5, item.w - 1, item.h - 1, radius);
+            ctx.stroke();
+          }
+          break;
+        }
+        case 'card': {
+          if (item.back === true) {
+            ctx.fillStyle = '#16242f';
+            roundRect(ctx, box.x, box.y, item.w, item.h, 3);
+            ctx.fill();
+            ctx.strokeStyle = '#2c3d51';
+            ctx.lineWidth = 1;
+            ctx.save();
+            roundRect(ctx, box.x, box.y, item.w, item.h, 3);
+            ctx.clip();
+            for (let offset = -item.h; offset < item.w; offset += 5) {
+              ctx.beginPath();
+              ctx.moveTo(box.x + offset, box.y + item.h);
+              ctx.lineTo(box.x + offset + item.h, box.y);
+              ctx.stroke();
+            }
+            ctx.restore();
+            break;
+          }
+          const parts = cardParts(item.card);
+          ctx.fillStyle = '#f2f5f8';
+          roundRect(ctx, box.x, box.y, item.w, item.h, 4);
+          ctx.fill();
+          ctx.fillStyle = parts?.red ? '#c0392b' : '#12181f';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          const label = parts ? parts.rank : String(item.card ?? '?');
+          ctx.font = `700 ${Math.round(item.h * 0.36)}px sans-serif`;
+          ctx.fillText(label, box.x + box.w / 2, box.y + box.h * 0.42);
+          if (parts) {
+            ctx.font = `400 ${Math.round(item.h * 0.3)}px sans-serif`;
+            ctx.fillText(parts.suit, box.x + box.w / 2, box.y + box.h * 0.72);
+          }
+          break;
+        }
+        case 'die': {
+          const size = Math.min(box.w, box.h);
+          ctx.fillStyle = '#f4f7fa';
+          roundRect(ctx, box.x, box.y, size, size, size * 0.22);
+          ctx.fill();
+          ctx.fillStyle = '#16222c';
+          const pips = pipsOf(item.face);
+          if (pips == null) {
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.font = `700 ${Math.round(size * 0.6)}px sans-serif`;
+            ctx.fillText(String(item.face), box.x + size / 2, box.y + size / 2);
+          } else {
+            const step = size / 3;
+            for (const slot of pips) {
+              const px = box.x + step * ((slot % 3) + 0.5);
+              const py = box.y + step * (Math.floor(slot / 3) + 0.5);
+              ctx.beginPath();
+              ctx.arc(px, py, size * 0.075, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+          break;
+        }
+        case 'cup': {
+          const width = box.w;
+          const height = box.h;
+          const centerX = box.x + width / 2;
+          ctx.fillStyle = resolveColor(item.color ?? '#6f8a9a');
+          // 杯盖钮与上沿
+          ctx.beginPath();
+          ctx.ellipse(centerX, box.y + height * 0.2, width * 0.32, height * 0.12, 0, 0, Math.PI * 2);
+          ctx.fill();
+          // 上宽下窄的杯身（梯形），与骰面/裸数字区分开
+          ctx.beginPath();
+          ctx.moveTo(box.x + width * 0.18, box.y + height * 0.2);
+          ctx.lineTo(box.x + width * 0.82, box.y + height * 0.2);
+          ctx.lineTo(box.x + width * 0.68, box.y + height * 0.9);
+          ctx.lineTo(box.x + width * 0.32, box.y + height * 0.9);
+          ctx.closePath();
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255,255,255,0.32)';
+          ctx.lineWidth = Math.max(1, width * 0.05);
+          ctx.beginPath();
+          ctx.moveTo(box.x + width * 0.36, box.y + height * 0.32);
+          ctx.lineTo(box.x + width * 0.64, box.y + height * 0.54);
+          ctx.stroke();
+          break;
+        }
+        case 'chips': {
+          for (let index = 0; index < (item.stack ?? 1); index += 1) {
+            const cy = box.y + box.h - item.r - index * 4;
+            ctx.fillStyle = resolveColor(item.color);
+            ctx.beginPath();
+            ctx.ellipse(box.x + box.w / 2, cy, item.r, item.r * 0.5, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = '#00000044';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+          }
+          break;
+        }
+        case 'text': {
+          ctx.font = `${item.weight ?? 400} ${item.size}px sans-serif`;
+          ctx.fillStyle = resolveColor(item.color);
+          ctx.textBaseline = 'middle';
+          const text = String(item.text ?? '');
+          const maxWidth = Math.max(1, box.w - 4);
+          if (item.align === 'left') {
+            ctx.textAlign = 'left';
+            ctx.fillText(text, box.x + 2, box.y + box.h / 2, maxWidth);
+          } else if (item.align === 'right') {
+            ctx.textAlign = 'right';
+            ctx.fillText(text, box.x + box.w - 2, box.y + box.h / 2, maxWidth);
+          } else {
+            ctx.textAlign = 'center';
+            ctx.fillText(text, box.x + box.w / 2, box.y + box.h / 2, maxWidth);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      ctx.restore();
+    }
+
+    function roundRect(ctx, x, y, w, h, r) {
+      const radius = Math.max(0, Math.min(r, Math.min(w, h) / 2));
+      ctx.beginPath();
+      ctx.moveTo(x + radius, y);
+      ctx.lineTo(x + w - radius, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+      ctx.lineTo(x + w, y + h - radius);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+      ctx.lineTo(x + radius, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+      ctx.lineTo(x, y + radius);
+      ctx.quadraticCurveTo(x, y, x + radius, y);
+      ctx.closePath();
+    }
+
+    // 颜色统一在这里落地：场景里可以写 `var(--felt)`（跟着主题走），
+    // 图集必须拿到具体的 rgb。读 CSS 变量而不是把色值抄一份。
+    function resolveColor(value) {
+      const text = String(value ?? '#ffffff');
+      if (!text.startsWith('var(')) return text;
+      const name = text.slice(4, -1).trim();
+      const root = typeof document === 'undefined' ? null : document.documentElement;
+      if (root == null || typeof getComputedStyle !== 'function') return '#17604f';
+      const computed = getComputedStyle(root).getPropertyValue(name);
+      return computed.trim() || '#17604f';
+    }
+
+    function hexToRgba(color, alpha) {
+      const text = String(color ?? '').trim();
+      if (text.startsWith('#') && (text.length === 7 || text.length === 4)) {
+        const full = text.length === 4
+          ? `#${text[1]}${text[1]}${text[2]}${text[2]}${text[3]}${text[3]}`
+          : text;
+        const r = parseInt(full.slice(1, 3), 16);
+        const g = parseInt(full.slice(3, 5), 16);
+        const b = parseInt(full.slice(5, 7), 16);
+        return `rgba(${r},${g},${b},${alpha})`;
+      }
+      const rgbMatch = /rgb\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/.exec(text);
+      if (rgbMatch) return `rgba(${rgbMatch[1]},${rgbMatch[2]},${rgbMatch[3]},${alpha})`;
+      return text;
+    }
+
+    // 入场动画的缩放系数。**两条渲染路径共用**：只在 GPU 路径里做，同一份场景在
+    // 没有显卡的机器上就会"座位直接出现"——那是两种页面。
+    function itemScale(item, now) {
+      if (item.kind !== 'avatar' && item.kind !== 'circle' && item.kind !== 'ring') return 1;
+      if (!venue.bornAt.has(item.id)) venue.bornAt.set(item.id, now);
+      return 0.6 + 0.4 * seatEntrance(now - venue.bornAt.get(item.id), 0);
+    }
+
+    // 场景 → 一次绘制所需的实例数组（WebGPU 用）。
+    function instancesOf(scene, atlas) {
+      const out = [];
+      const now = performance.now();
+      for (const item of scene.items) {
+        const box = atlas.rects.get(item.id);
+        if (box == null) continue;
+        const scale = itemScale(item, now);
+        out.push({
+          center: [itemCenterX(item), itemCenterY(item)],
+          size: [box.w * scale, box.h * scale],
+          uv: [
+            box.x / atlas.canvas.width,
+            box.y / atlas.canvas.height,
+            box.w / atlas.canvas.width,
+            box.h / atlas.canvas.height,
+          ],
+          // 颜色与透明度**已经烘进图集**（`paintItem` 用 fill/globalAlpha，
+          // 头像走 `paintAvatar` 时也把 alpha 传了进去）。
+          // 这里再乘一遍 item 的颜色就是把颜色平方：台面 `#1b2b33` 会变成 `#03070a`，
+          // 整张桌子黑成一片。实例色只留白色，乘法等于不乘。
+          color: [1, 1, 1, 1],
+          rot: item.rot ?? 0,
+        });
+      }
+      return out;
+    }
+
+    function itemCenterX(item) {
+      return item.kind === 'line' ? (item.x1 + item.x2) / 2 : item.x;
+    }
+
+    function itemCenterY(item) {
+      return item.kind === 'line' ? (item.y1 + item.y2) / 2 : item.y;
+    }
+
+    // 头像缓存与入场时刻表都按"当前场景还用到哪些"回收。
+    //
+    // 只增不删的话，长开的观战页每换一桌/每换一次头像就多留一张 128×128 位图
+    // （约 64KB），`bornAt` 还会以整段头像 SVG 为键留着；`entranceRunning`
+    // 每帧遍历全部历史。而这里只缓存成功的位图，失败的下次还会重试。
+    function pruneAvatarCache(scene) {
+      const live = new Set();
+      const animating = new Set();
+      for (const item of scene.items) {
+        if (item.kind === 'avatar' && item.avatar != null) live.add(item.avatar);
+        if (item.kind === 'avatar' || item.kind === 'circle' || item.kind === 'ring') {
+          animating.add(item.id);
+        }
+      }
+      for (const uri of [...venue.avatarCache.keys()]) {
+        if (!live.has(uri)) venue.avatarCache.delete(uri);
+      }
+      for (const id of [...venue.bornAt.keys()]) {
+        if (!animating.has(id)) venue.bornAt.delete(id);
+      }
+    }
+
+    // 把 scene 画出来。任何一步出问题都退回 Canvas2D：观战页的第一要求是
+    // "能看到"，不是"用上了 GPU"。
+    //
+    // 重绘走单飞循环：并发到来的请求只递增 generation 并复用正在跑的那条链。
+    // 初始化期间不会有第二次 startGpu；每个 await 回来都先比对 generation，
+    // 旧场景的结果不得再上传图集或提交绘制。
+    function paintScene(scene) {
+      venue.scene = scene;
+      venue.target = scene.camera;
+      pruneAvatarCache(scene);
+      return requestPaint();
+    }
+
+    // 不换场景，只把当前这一帧重新画一次（镜头缓动、改变窗口大小）。
+    function requestPaint() {
+      venue.generation += 1;
+      if (venue.painting) return venue.paintPromise;
+      venue.painting = true;
+      venue.paintPromise = (async () => {
+        try {
+          while (true) {
+            const generation = venue.generation;
+            await paintOnce(generation);
+            if (generation === venue.generation) break;
+          }
+        } finally {
+          venue.painting = false;
+          venue.paintPromise = null;
+        }
+      })();
+      return venue.paintPromise;
+    }
+
+    async function paintOnce(generation) {
+      if (venue.scene == null) return;
+      if (venue.gpu == null && venue.status !== 'cpu' && venue.status !== 'failed') {
+        venue.status = 'starting';
+        let gpu = null;
+        try {
+          gpu = await startGpu(venue.canvas);
+        } catch (error) {
+          // `startGpu` 自己兜了所有异常；这里再兜一层——它若因将来的改动开始
+          // 拒绝，画面也不能停在空白，退回 Canvas2D 总比白屏强。
+          console.warn('WebGPU 初始化失败，退回 Canvas2D', error);
+        }
+        // 初始化结果必须落地：这份 device 是当前画布唯一的后端；等待期间
+        // 即使来了新场景，也应由下一圈使用它，不能再次初始化。
+        venue.gpu = gpu;
+        venue.status = gpu == null ? 'cpu' : 'gpu';
+        if (gpu == null) switchToCpuCanvas();
+      }
+      if (generation !== venue.generation) return;
+      if (venue.gpu == null) {
+        // 图集没变时同步画这一帧（镜头缓动/窗口变化每帧都会经过这条快路径）；
+        // 需要重烘时才进入异步的 bakeAtlas。
+        const atlasKey = venue.scene.items.map((item) => item.id).join('|');
+        if (venue.atlas != null && venue.atlasKey === atlasKey) {
+          paintCpu(venue.scene, venue.atlas);
+        } else {
+          await paintCpuAtlas(venue.scene, generation);
+        }
+        return;
+      }
+      await paintGpu(venue.scene, generation);
+    }
+
+    // 场景 → 画布的比例：取两个方向的**较小者**。
+    //
+    // 只按宽度缩放会在宽屏上把桌子裁掉：设计分辨率是 1000×560（约 16:9），
+    // 而大厅那一格的高度由窗口高度决定，1440×900 的窗口里它差不多是 1140×400
+    // ——按宽度算出的比例会把下方两个座位挤出画面。
+    function sceneScale(width, height) {
+      const w = Math.max(1, Number(width) || 1);
+      const h = Math.max(1, Number(height) || 1);
+      return Math.min(w / SCENE_W, h / SCENE_H);
+    }
+
+    function fitCanvas() {
+      const canvas = venue.canvas;
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const width = Math.max(1, Math.round(rect.width * dpr));
+      const height = Math.max(1, Math.round(rect.height * dpr));
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      venue.width = Math.max(1, rect.width);
+      venue.height = Math.max(1, rect.height);
+      venue.dpr = dpr;
+    }
+
+    async function paintGpu(scene, generation = venue.generation) {
+      try {
+        await drawGpu(scene, generation);
+      } catch (error) {
+        // 设备丢失、纹理超限、上下文失效：任何一种都不该让大厅停在最后一帧上。
+        await failOverFromGpu(error);
+      }
+    }
+
+    // WebGPU 异步失败与同步异常的唯一汇合点：换新画布，再用当前最新场景
+    // （而不是失败时手里的旧 scene）画 Canvas2D。
+    async function failOverFromGpu(error) {
+      if (venue.gpu == null) return;
+      console.warn('WebGPU 绘制失败，退回 Canvas2D', error);
+      switchToCpuCanvas();
+      if (venue.scene != null) await paintCpuAtlas(venue.scene, venue.generation);
+    }
+
+    // 相机 uniform 的字节布局，与着色器里的 `Camera` 一一对应：
+    //   [0..2) view（偏移 0）、[2..4) screen（偏移 8）、[4] 缩放（偏移 16）。
+    // 抽成函数是为了能验：布局错开一半时着色器读到的是全零，画面只剩清屏色，
+    // 而这种错误既不会报错也不会退回 Canvas2D。
+    function cameraUniform(state) {
+      const floats = new Float32Array(8);
+      floats[0] = state.camera.x;
+      floats[1] = state.camera.y;
+      floats[2] = state.width * state.dpr;
+      floats[3] = state.height * state.dpr;
+      // 等比缩放：只按宽度算会把宽屏上的座位裁掉。
+      floats[4] = state.camera.zoom * sceneScale(state.width, state.height) * state.dpr;
+      return floats;
+    }
+
+    async function drawGpu(scene, generation = venue.generation) {
+      const gpu = venue.gpu;
+      const device = gpu?.device;
+      if (
+        device == null
+        || typeof device.pushErrorScope !== 'function'
+        || typeof device.popErrorScope !== 'function'
+      ) {
+        return drawGpuBody(scene, generation);
+      }
+      device.pushErrorScope('validation');
+      device.pushErrorScope('out-of-memory');
+      let failure = null;
+      try {
+        await drawGpuBody(scene, generation);
+      } catch (error) {
+        failure = error;
+      }
+      let asyncError = null;
+      try {
+        asyncError = await device.popErrorScope();
+      } catch (error) {
+        asyncError = error;
+      }
+      try {
+        const validationError = await device.popErrorScope();
+        if (asyncError == null) asyncError = validationError;
+      } catch (error) {
+        if (asyncError == null) asyncError = error;
+      }
+      if (failure != null) throw failure;
+      if (asyncError != null) {
+        throw new Error(`WebGPU 异步错误: ${asyncError.message ?? asyncError}`);
+      }
+    }
+
+    async function drawGpuBody(scene, generation = venue.generation) {
+      if (generation !== venue.generation) return;
+      const gpu = venue.gpu;
+      fitCanvas();
+      const atlasKey = scene.items.map((item) => item.id).join('|');
+      const atlas = venue.atlas != null && venue.atlasKey === atlasKey
+        ? venue.atlas
+        : await bakeAtlas(scene.items);
+      // 等待头像 / 图集烘焙期间可能已经来了更新的 scene。旧结果不能上传或提交，
+      // 否则最后完成的旧画面会把新的一帧盖回去。
+      if (generation !== venue.generation || venue.gpu !== gpu) return;
+      if (atlas == null) {
+        switchToCpuCanvas();
+        await paintCpuAtlas(scene, generation);
+        return;
+      }
+
+      if (venue.atlasKey !== atlasKey) {
+        venue.atlas = atlas;
+        venue.atlasKey = atlasKey;
+      }
+      // "贴图上是不是这份图集"只能按**对象身份**判断。
+      //
+      // 按像素尺寸判断会漏：图集是货架式排版，宽永远是 2048，高由最高的一项
+      // 决定——重烘出来的往往和上一张同宽同高（叫数变了、底池变了、座位标签
+      // 变了，字号没变）。那种情况下尺寸相等，上传被跳过，画面就停在第一次
+      // 烘焙的样子：台上打的是上一轮的字，牌桌上还是上一手的牌。
+      if (gpu.atlas !== atlas) {
+        if (gpu.texture == null || gpu.textureWidth !== atlas.canvas.width || gpu.textureHeight !== atlas.canvas.height) {
+          if (gpu.texture != null) gpu.texture.destroy();
+          gpu.texture = gpu.device.createTexture({
+            size: [atlas.canvas.width, atlas.canvas.height],
+            format: 'rgba8unorm',
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+          });
+          gpu.textureWidth = atlas.canvas.width;
+          gpu.textureHeight = atlas.canvas.height;
+          // 换了纹理就必须换 bindGroup：旧的那份还指着已销毁的视图。
+          gpu.bindGroup = gpu.device.createBindGroup({
+            layout: gpu.pipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: gpu.uniform } },
+              { binding: 1, resource: gpu.texture.createView() },
+              { binding: 2, resource: gpu.sampler },
+            ],
+          });
+        }
+        gpu.device.queue.copyExternalImageToTexture(
+          { source: atlas.canvas },
+          { texture: gpu.texture },
+          [atlas.canvas.width, atlas.canvas.height],
+        );
+        gpu.atlas = atlas;
+      }
+
+      const instances = instancesOf(scene, atlas);
+      if (!instances.length) return;
+      const floats = new Float32Array(instances.length * 16);
+      instances.forEach((instance, index) => {
+        const base = index * 16;
+        floats[base + 0] = instance.center[0];
+        floats[base + 1] = instance.center[1];
+        floats[base + 2] = instance.size[0];
+        floats[base + 3] = instance.size[1];
+        floats[base + 4] = instance.uv[0];
+        floats[base + 5] = instance.uv[1];
+        floats[base + 6] = instance.uv[2];
+        floats[base + 7] = instance.uv[3];
+        floats[base + 8] = instance.color[0];
+        floats[base + 9] = instance.color[1];
+        floats[base + 10] = instance.color[2];
+        floats[base + 11] = instance.color[3];
+        floats[base + 12] = instance.rot;
+      });
+
+      if (gpu.instanceBuffer == null || gpu.capacity < floats.byteLength) {
+        if (gpu.instanceBuffer != null) gpu.instanceBuffer.destroy();
+        gpu.instanceBuffer = gpu.device.createBuffer({
+          size: floats.byteLength,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
+        gpu.capacity = floats.byteLength;
+      }
+      gpu.device.queue.writeBuffer(gpu.instanceBuffer, 0, floats);
+
+      gpu.device.queue.writeBuffer(gpu.uniform, 0, cameraUniform(venue));
+
+      const encoder = gpu.device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: gpu.context.getCurrentTexture().createView(),
+          clearValue: { r: 0.039, g: 0.055, b: 0.075, a: 1 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        }],
+      });
+      pass.setPipeline(gpu.pipeline);
+      pass.setBindGroup(0, gpu.bindGroup);
+      pass.setVertexBuffer(0, gpu.instanceBuffer);
+      pass.draw(6, instances.length);
+      pass.end();
+      gpu.device.queue.submit([encoder.finish()]);
+    }
+
+    // 退回 Canvas2D 时必须**换一块画布**：一个 canvas 只能取到一种上下文类型，
+    // 已经 `getContext('webgpu')` 过的画布再 `getContext('2d')` 会返回 null——
+    // 那种"降级"只会得到一块永久空白的画布，而图例还写着 Canvas2D。
+    function switchToCpuCanvas() {
+      const old = venue.canvas;
+      const fresh = document.createElement('canvas');
+      if (old != null && old.getAttribute != null) {
+        fresh.id = old.id || 'venue-canvas';
+        const label = old.getAttribute('aria-label');
+        if (label != null) fresh.setAttribute('aria-label', label);
+        if (old.parentNode != null) old.parentNode.replaceChild(fresh, old);
+      }
+      venue.canvas = fresh;
+      // `ResizeObserver` 还盯着被换下去的那个节点：不重新观察，改窗口大小之后
+      // 新画布不会重绘，浏览器只能把旧位图拉大。
+      if (venue.observer != null) venue.observer.observe(fresh);
+      venue.ctx2d = fresh.getContext('2d');
+      // 旧设备要显式销毁：它已经画不到任何地方了，留着只占显存与内部缓冲。
+      // 一次降级就漏一个 device，长时间开着观战页的浏览器会一路涨上去。
+      if (venue.gpu != null && venue.gpu.device != null && typeof venue.gpu.device.destroy === 'function') {
+        venue.gpu.device.destroy();
+      }
+      venue.gpu = null;
+      venue.status = 'cpu';
+      refreshLegend();
+      if (venue.ctx2d == null) {
+        // 连 2D 都拿不到：这是真的画不出来，要说出来而不是留白。
+        console.error('Canvas2D 上下文不可用，大厅无法渲染');
+        venue.status = 'failed';
+      }
+      return venue.ctx2d;
+    }
+
+    // Canvas2D 后端：与 WebGPU 共用 `bakeAtlas` 产出的图集（`venue.atlas`）。
+    // 没有 `navigator.gpu` 的机器走这条：观战页的第一要求是"能看到"。
+    //
+    // 生产路径调用 `paintCpu(scene, atlas)` 按图集矩形 drawImage；无图集参数
+    // 的调用逐项直画，供直接验证 `paintItem` 的单元用例使用。两条路径共用
+    // 同一份 items 与同一份 `paintItem` 画法，布局与观感一致。
+    function paintCpu(scene, atlas = null) {
+      const canvas = venue.canvas;
+      if (venue.ctx2d == null) venue.ctx2d = canvas.getContext('2d');
+      const ctx = venue.ctx2d;
+      if (ctx == null) {
+        console.error('Canvas2D 上下文不可用，大厅无法渲染');
+        venue.status = 'failed';
+        return;
+      }
+      fitCanvas();
+      // 等比缩放 + 居中：留白比裁掉座位好，而且留白是背景色，看起来就是暗场。
+      const scale = sceneScale(venue.width, venue.height) * venue.dpr;
+      const offsetX = (canvas.width - SCENE_W * scale) / 2;
+      const offsetY = (canvas.height - SCENE_H * scale) / 2;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.fillStyle = '#0a0e13';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      // 与着色器同一组公式：把相机中心挪到画布中心，再按 zoom 放大。少了这两行，
+      // 没有 GPU 的机器上镜头永远不动——"随行动者缓动"只在 GPU 路径上成立。
+      const camera = venue.camera || { x: SCENE_W / 2, y: SCENE_H / 2, zoom: 1 };
+      ctx.setTransform(scale, 0, 0, scale, offsetX, offsetY);
+      ctx.translate(SCENE_W / 2, SCENE_H / 2);
+      ctx.scale(camera.zoom, camera.zoom);
+      ctx.translate(-camera.x, -camera.y);
+
+      for (const item of scene.items) {
+        if (item.kind === 'line') {
+          ctx.save();
+          ctx.globalAlpha = item.alpha ?? 1;
+          ctx.strokeStyle = resolveColor(item.color);
+          ctx.lineWidth = item.width ?? 1;
+          ctx.beginPath();
+          ctx.moveTo(item.x1, item.y1);
+          ctx.lineTo(item.x2, item.y2);
+          ctx.stroke();
+          ctx.restore();
+          continue;
+        }
+        if (atlas != null) {
+          // 与 GPU 的实例四边形同一组数据：中心、按入场动画缩放后的尺寸、
+          // 图集 source 矩形。颜色/透明度已烘进图集，不能再乘一遍。
+          const box = atlas.rects.get(item.id);
+          if (box == null) continue;
+          const scale = itemScale(item, performance.now());
+          const width = box.w * scale;
+          const height = box.h * scale;
+          ctx.save();
+          ctx.translate(item.x, item.y);
+          if (item.rot) ctx.rotate(item.rot);
+          ctx.drawImage(
+            atlas.canvas,
+            box.x, box.y, box.w, box.h,
+            -width / 2, -height / 2, width, height,
+          );
+          ctx.restore();
+          continue;
+        }
+        // 入场动画：围绕自身中心缩放。**不能**在这里另开一条绘制路径——头像
+        // 不走 `paintItem`，另起一条会让它在 420ms 的入场期里干脆不画。
+        const scale = itemScale(item, performance.now());
+        const scaled = scale !== 1;
+        if (scaled) {
+          ctx.save();
+          ctx.translate(item.x, item.y);
+          ctx.scale(scale, scale);
+          ctx.translate(-item.x, -item.y);
+        }
+        if (item.kind === 'avatar') {
+          // 头像与图集走同一条路径：先取一张位图，再按圆裁剪。
+          if (!venue.avatarCache.has(item.avatar)) {
+            loadAvatar(item.avatar).then((bitmap) => {
+              if (bitmap == null) return; // 失败不落表，下次还会再试
+              venue.avatarCache.set(item.avatar, bitmap);
+              if (venue.gpu == null && venue.status === 'cpu' && venue.scene != null) paintCpu(venue.scene);
+            });
+          }
+          const bitmap = venue.avatarCache.get(item.avatar);
+          const r = item.r;
+          ctx.save();
+          ctx.globalAlpha = item.alpha ?? 1;
+          ctx.beginPath();
+          ctx.arc(item.x, item.y, r, 0, Math.PI * 2);
+          ctx.clip();
+          ctx.fillStyle = '#101a24';
+          ctx.fillRect(item.x - r, item.y - r, r * 2, r * 2);
+          if (bitmap != null) {
+            ctx.drawImage(bitmap, item.x - r, item.y - r, r * 2, r * 2);
+          } else {
+            ctx.fillStyle = item.color ?? '#c3d1de';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.font = `700 ${Math.round(r * 0.96)}px sans-serif`;
+            ctx.fillText(initialOf(item.label ?? ''), item.x, item.y);
+          }
+          ctx.restore();
+          if (scaled) ctx.restore();
+          continue;
+        }
+        // 其余 item 与图集烘焙共用一份画法：给一个以自己为中心的格子。
+        const box = measureItem(ctx, item);
+        if (box != null) {
+          paintItem(ctx, { x: item.x - box.w / 2, y: item.y - box.h / 2, w: box.w, h: box.h }, item);
+        }
+        if (scaled) ctx.restore();
+      }
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
+
+    // CPU 路径也走同一次 `bakeAtlas`：与 GPU 上传的 `venue.atlas` 是同一份
+    // canvas 与 rects。等图集/头像位图期间新来的 scene 由 generation 丢弃，
+    // 与 `drawGpu` 的 latest-wins 规则相同。
+    async function paintCpuAtlas(scene, generation = venue.generation) {
+      const atlasKey = scene.items.map((item) => item.id).join('|');
+      const atlas = venue.atlas != null && venue.atlasKey === atlasKey
+        ? venue.atlas
+        : await bakeAtlas(scene.items);
+      if (generation !== venue.generation) return;
+      if (atlas == null) {
+        paintCpu(scene);
+        return;
+      }
+      venue.atlas = atlas;
+      venue.atlasKey = atlasKey;
+      paintCpu(scene, atlas);
+    }
+
+    // 入场动画还没走完？（座位从 0.6 缩到 1 需要 ~420ms）
+    function entranceRunning() {
+      const now = performance.now();
+      for (const born of venue.bornAt.values()) {
+        if (now - born < 500) return true;
+      }
+      return false;
+    }
+
+    // 相机缓动。只在这个循环里推镜头：把"谁在行动"的变化做成一次移动，
+    // 而不是每帧瞬移。
+    function animateCamera() {
+      const camera = venue.camera;
+      const target = venue.target ?? camera;
+      const ease = 0.12;
+      const dx = target.x - camera.x;
+      const dy = target.y - camera.y;
+      const dz = target.zoom - camera.zoom;
+      const moving = Math.abs(dx) > 0.4 || Math.abs(dy) > 0.4 || Math.abs(dz) > 0.001;
+      if (!moving && !entranceRunning()) {
+        venue.frame = null;
+        return;
+      }
+      camera.x += dx * ease;
+      camera.y += dy * ease;
+      camera.zoom += dz * ease;
+      // 所有生产重绘都经过同一队列；CPU 快速路径在图集已烘好时仍同步画完。
+      void requestPaint();
+      venue.frame = requestAnimationFrame(animateCamera);
+    }
+
+    function nudgeCamera() {
+      if (venue.frame == null) venue.frame = requestAnimationFrame(animateCamera);
+    }
+
+    // ── 信息层 ──
     function renderRange(state) {
       const min = Number(state.min);
       const max = Number(state.max);
@@ -2020,7 +3263,7 @@
       const shown = feed.items.slice(-FEED_LIMIT).reverse();
       const rows = shown.map((item) => {
         const seat = item.seat == null ? null : seats[Number(item.seat)];
-        const who = item.who ?? seat?.name ?? '—';
+        const who = item.who ?? (seat != null ? seat.name : '—');
         const color = item.seat == null ? '' : colorForSeat(Number(item.seat));
         return `<li class="feed-item" style="--seat:${esc(color || 'var(--border-hi)')}">
         <span class="feed-dot${item.seat == null ? ' system' : ''}"></span>
@@ -2106,48 +3349,71 @@
       return `<details class="raw"><summary>原始状态（引擎自己的 JSON）</summary><pre>${esc(text)}</pre></details>`;
     }
 
+    // 大厅的图例：座位数、还差几个人、渲染后端。
+    function renderLegend(game, scene) {
+      const parts = [];
+      if (scene.slots > 0) {
+        const filled = scene.seats.filter((seat) => !seat.empty).length;
+        parts.push(`<span>座位 <b>${filled}/${scene.slots}</b></span>`);
+        if (filled < scene.slots && !scene.finished) {
+          parts.push(`<span>还差 <b>${scene.slots - filled}</b> 人</span>`);
+        }
+        if (scene.slotsCapped) {
+          parts.push(`<span>容量超过显示上限，仅显示 ${scene.slots} 席</span>`);
+        }
+      }
+      const backend = venue.status === 'gpu' ? 'WebGPU' : venue.status === 'cpu' ? 'Canvas2D' : '…';
+      parts.push(`<span>渲染 <b>${esc(backend)}</b></span>`);
+      return parts.join('');
+    }
+
+    // 后端状态变化不只发生在 renderStage 里：device.lost / uncapturederror 可能在
+    // 页面空闲时把 GPU 换成 Canvas2D，图例也必须立刻改口。
+    function refreshLegend() {
+      const legend = document.getElementById('venue-legend');
+      const game = selectedGame();
+      if (legend == null || game == null || venue.scene == null) return;
+      legend.innerHTML = renderLegend(game, venue.scene);
+    }
+
     // 回放的空态。文案不复用实时那句"读不到对局列表"：回放里失败的是录制，
     // 说成"对局列表"会把人送去查一个这屏根本没请求过的接口。
     function renderReplayBlank(problem, title) {
       if (!adminToken()) {
-        return `<div class="blank"><div class="big">这个页面还没有凭证</div>
+        return `<div class="big">这个页面还没有凭证</div>
       <div>和实时页一样，回放也要 <code>?token=&lt;ADMIN_TOKEN&gt;</code> 才能读</div>
       <div>token 在服务启动日志里，或由 <code>AGENT_GAME_ADMIN_TOKEN</code> 指定</div>
-      ${problem ? `<div class="problem">${esc(problem)}</div>` : ''}</div>`;
+      ${problem ? `<div class="problem">${esc(problem)}</div>` : ''}`;
       }
       if (problem) {
-        return `<div class="blank"><div class="big">${esc(title ?? '读不到这条录制')}</div>
-      <div class="problem">${esc(problem)}</div></div>`;
+        return `<div class="big">${esc(title ?? '读不到这条录制')}</div>
+      <div class="problem">${esc(problem)}</div>`;
       }
-      return `<div class="blank"><div class="big">选一条录制</div>
-      <div>左栏是这台服务录下来的对局</div></div>`;
+      return `<div class="big">选一条录制</div>
+      <div>左栏是这台服务录下来的对局</div>`;
     }
 
-    // 舞台的空态：没有凭证 / 没有对局 / 读不到列表。
+    // 大厅的空态：没有凭证 / 没有对局 / 读不到列表。
     //
     // 三种都要能出现。只写"暂无对局"会让 403 看起来像"还没有人开局"——
     // 而这两种情况的下一步动作完全不同（去要 token，还是等 Agent）。
     function renderBlank(problem) {
       if (!adminToken()) {
-        return `<div class="blank"><div class="big">这个页面还没有凭证</div>
+        return `<div class="big">这个页面还没有凭证</div>
       <div>用 <code>/admin?token=&lt;ADMIN_TOKEN&gt;</code> 打开才能拉到对局</div>
       <div>token 在服务启动日志里，或由 <code>AGENT_GAME_ADMIN_TOKEN</code> 指定</div>
-      ${problem ? `<div class="problem">${esc(problem)}</div>` : ''}</div>`;
+      ${problem ? `<div class="problem">${esc(problem)}</div>` : ''}`;
       }
       if (problem) {
-        return `<div class="blank"><div class="big">读不到对局列表</div>
-      <div class="problem">${esc(problem)}</div></div>`;
+        return `<div class="big">读不到对局列表</div>
+      <div class="problem">${esc(problem)}</div>`;
       }
-      return `<div class="blank"><div class="big">暂无对局</div>
-      <div>让 Agent 连上来开一局，这里会自动出现</div></div>`;
+      return `<div class="big">暂无对局</div>
+      <div>让 Agent 连上来开一局，这里会自动出现</div>`;
     }
 
-    // 舞台 HTML 的**纯函数**形式：给定一局，产出这一屏。
-    // 和 DOM 分开是为了让 `tools/verify-admin-ui.js` 能在没有浏览器的情况下
-    // 直接跑它——页面的排版逻辑是最容易悄悄坏掉的部分（少一个转义点、
-    // 事件流顺序反了），而那些都看不出来"有没有崩"。
-    function stageHtml(game) {
-      const state = game.state ?? {};
+    // 信息层 HTML 的**纯函数**形式：给定一局，产出这一屏的文本部分。
+    function detailHtml(state) {
       const feed = renderFeed(state);
       const aside = renderAside(state);
       // 侧栏没有内容时（单人局没有摊牌与桌参数）就让事件流占满整行：
@@ -2156,45 +3422,66 @@
         ? `<div class="cols">${feed}${aside}</div>`
         : `<div class="cols single">${feed}</div>`;
       return [
-        stageHead(game),
         renderMetrics(state),
         renderRange(state),
-        renderBoard(state),
-        renderSeats(game, state),
         columns,
         renderRaw(state),
       ].filter(Boolean).join('');
     }
 
+    // 舞台 = 大厅（画布）+ 标题条 + 信息层。三处各管一段：画布只画"桌子"，
+    // `venue-head` 只放标识与时钟，`detail` 放文本。
     function renderStage(force) {
-      const stage = document.getElementById('stage');
+      const head = document.getElementById('venue-head');
+      const legend = document.getElementById('venue-legend');
+      const detail = document.getElementById('detail');
+      const blank = document.getElementById('venue-blank');
       const game = selectedGame();
+
       if (!game && player.id != null) {
         // 回放里"没有选中的对局"只有两种情形：还没选具体一条（`?replay=list`），
-        // 或者录制读失败。落到实时那句"让 Agent 连上来开一局"会把真正的失败
-        // 原因盖掉，还指向一件无关的事。
-        if (player.id === 'list' || view.replayProblem != null) {
-          stage.innerHTML = renderReplayBlank(
-            view.replayProblem,
-            view.replayProblem == null ? undefined : '读取录制列表失败',
-          );
-        }
+        // 或者录制读失败/没有帧。落到实时那句"让 Agent 连上来开一局"会把真正的
+        // 失败原因盖掉，还指向一件无关的事。
+        const failure = view.replayFailure ?? {};
+        blank.innerHTML = renderReplayBlank(
+          failure.problem ?? view.replayProblem ?? null,
+          failure.title ?? (view.replayProblem == null ? undefined : '读取录制列表失败'),
+        );
+        blank.hidden = false;
+        head.innerHTML = '';
+        legend.innerHTML = '';
+        detail.innerHTML = '';
         view.renderedSig = null;
         return;
       }
       if (!game) {
-        stage.innerHTML = renderBlank();
+        blank.innerHTML = renderBlank();
+        blank.hidden = false;
+        head.innerHTML = '';
+        legend.innerHTML = '';
+        detail.innerHTML = '';
         view.renderedSig = null;
         return;
       }
+
       // 状态没变就不重绘：卡片不会闪，选中的文字不会丢。
       // 上帝视角开关要参与签名，否则切换后画面停在旧的那一份。
       // 签名必须含 session_id：两张状态一模一样的桌子（都停在 waiting）切换时，
-      // 只比 state 会判定"没变"，舞台就停在上一局。
-      const sig = `${String(game.session_id ?? '')}|${signOf(game)}|${view.secrets ? 1 : 0}`;
+      // 只比 state 会判定"没变"，大厅就停在上一局。
+      const sig = sceneSignature(game);
       if (!force && sig === view.renderedSig) return;
       view.renderedSig = sig;
-      stage.innerHTML = stageHtml(game);
+
+      const scene = buildScene(game);
+      head.innerHTML = venueHead(game);
+      legend.innerHTML = renderLegend(game, scene);
+      detail.innerHTML = detailHtml(game.state ?? {});
+      blank.hidden = true;
+      paintScene(scene).then(() => {
+        if (venue.scene !== scene) return;
+        legend.innerHTML = renderLegend(game, scene);
+        nudgeCamera();
+      });
     }
 
     // ── 数据 ──
@@ -2206,7 +3493,9 @@
       for (const game of games) {
         const sid = String(game.session_id ?? '');
         alive.add(sid);
-        const sig = signOf(game);
+        // 用 `changeSignature` 而不是 `sceneSignature`：拨遮挡开关是本地视角，
+        // 不该被记成"这一局刚才有动作"。
+        const sig = changeSignature(game);
         const state = game.state ?? {};
         const turn = state.current_turn == null ? null : Number(state.current_turn);
         const previous = view.observed.get(sid);
@@ -2312,7 +3601,9 @@
         // 手上没有可看的对局时，原因要落在舞台上：只留在左栏会让人以为
         // 舞台还在加载。已经有对局在播则保留画面，别把正在看的那桌擦掉。
         if (selectedGame() == null) {
-          document.getElementById('stage').innerHTML = renderBlank(error.message);
+          const blank = document.getElementById('venue-blank');
+          blank.innerHTML = renderBlank(error.message);
+          blank.hidden = false;
         }
       } finally {
         view.inFlight = false;
@@ -2325,7 +3616,8 @@
 
     // ── 时钟 ──
     //
-    // 只改文本，不重绘：否则每秒重建一次 DOM，牌面会闪、选中会丢。
+    // DOM 里的时间文案只改文本，不重建节点：否则每秒重建一次 DOM，牌面会闪、
+    // 选中会丢。画布上行动者的思考秒数没有 DOM 文本可改——改场景项再重绘一帧。
     function tick() {
       const now = nowMs();
       for (const node of document.querySelectorAll('[data-ago]')) {
@@ -2339,17 +3631,28 @@
         if (!Number.isFinite(at)) continue;
         node.textContent = `已经过 ${formatSpan(now - at)}`;
       }
-      for (const node of document.querySelectorAll('[data-since]')) {
-        const at = Number(node.dataset.since);
-        if (!Number.isFinite(at)) continue;
-        node.textContent = `行动 ${Math.max(0, Math.round((now - at) / 1000))} 秒`;
+      // 思考秒数长在场景项里（`buildScene` 写 `thinking`），每过一秒改 `text`
+      // 与 `id` 再重绘：`id` 进图集键，不改的话 GPU 路径会一直复用第一秒烘焙的
+      // 那张字。未观察到轮转时文本恒为「行动中」，不触发重绘。
+      let thinkingChanged = false;
+      const scene = venue.scene;
+      if (scene != null && Array.isArray(scene.items)) {
+        for (const item of scene.items) {
+          if (item.thinking == null) continue;
+          const next = thinkingText(item.thinking.since, now);
+          if (next === item.text) continue;
+          item.text = next;
+          item.id = `text:thinking:${item.thinking.slot}:${item.thinking.size.toFixed(2)}:${next}`;
+          thinkingChanged = true;
+        }
       }
+      if (thinkingChanged) void paintScene(scene);
     }
 
     // ── 回放 ──
     //
     // 回放不是另一套渲染：`applyGames` 已经是唯一入口，播放器只要按时间轴把
-    // 同一个信封喂进去，桌面、座位、事件流就与实时模式长得一模一样。
+    // 同一个信封喂进去，桌子、座位、事件流就与实时模式长得一模一样。
     //
     // 两处必须与实时区分：
     // - **时钟**：`nowMs()` 返回虚拟时间，否则"已经过""N 秒前"显示的是
@@ -2383,6 +3686,19 @@
       return found;
     }
 
+    // 第 `index` 帧生效的座位卡：往回找最近一次带 `roster` 的帧。
+    //
+    // 服务端只在座位卡变化时写 `roster`（一套八张头像有几十 KB，每帧重抄一遍
+    // 会把录制从几百 KB 变成几十 MB），所以读取方必须沿用上一帧的那一份。
+    // 往回找而不是只记"最后见到的"：拖动进度条往回拖时要能还原当时那张卡。
+    function rosterAt(frames, index) {
+      for (let cursor = Math.min(index, frames.length - 1); cursor >= 0; cursor -= 1) {
+        const roster = frames[cursor]?.roster;
+        if (Array.isArray(roster)) return roster;
+      }
+      return [];
+    }
+
     function clockText(ms) {
       const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
       const minutes = Math.floor(total / 60);
@@ -2394,8 +3710,15 @@
       if (!player.frames.length || player.meta == null) return;
       const index = frameIndexAt(player.frames, player.cursor);
       if (!force && index === player.index) return;
+      // 顺序前进一帧就是"接着播"，其余情况（拖动、跳转、回退）都算跳帧。
+      const stepped = index === player.index + 1;
       player.index = index;
       const frame = player.frames[index];
+      player.roster = rosterAt(player.frames, index);
+      // 只有跳帧才重放入场动画：拖动进度条之后画面该重新入座一次。
+      // 顺序播放不能清——回放是 100ms 一帧，每帧都清会让所有座位持续重播
+      // 420ms 的入场缩放，桌面一路脉动，`entranceRunning()` 也恒为真、rAF 不落 idle。
+      if (!stepped) venue.bornAt.clear();
       // `created_at` 给 0：锚点是这一局的开局时刻，于是"已经过"正好等于游标。
       applyGames(
         [{
@@ -2403,6 +3726,8 @@
           game_type: player.meta.game_type,
           display_name: player.meta.display_name,
           created_at: 0,
+          capacity: player.meta.capacity ?? null,
+          roster: player.roster,
           state: frame.state,
         }],
         Number(player.meta.started_at_unix_ms || 0),
@@ -2444,13 +3769,34 @@
       player.timer = setInterval(stepReplay, 100);
     }
 
+    // 回放读不出、空录制、切回录制列表这三处共用的舞台重置。只贴错误遮罩不够：
+    // 先把上一份回放的标题/图例/详情清掉，并清空 `view.games` / `view.selected` /
+    // `view.renderedSig`。否则先播过一条录制再点一条坏录制，上一份的详情（含秘密）
+    // 仍留在屏幕上；此时切遮挡开关会走 `renderStage(true)`，拿残留的旧对局重新画。
+    function resetReplayStage(problem, title) {
+      const blank = document.getElementById('venue-blank');
+      blank.innerHTML = renderReplayBlank(problem, title);
+      blank.hidden = false;
+      document.getElementById('venue-head').innerHTML = '';
+      document.getElementById('venue-legend').innerHTML = '';
+      document.getElementById('detail').innerHTML = '';
+      view.games = [];
+      view.selected = null;
+      view.renderedSig = null;
+      view.replayFailure = { problem: problem ?? null, title: title ?? null };
+      venue.scene = null;
+      venue.generation += 1;
+    }
+
     async function enterReplay(id) {
+      const request = ++replayRequestSeq;
       player.id = id;
       player.playing = false;
       player.cursor = 0;
       player.index = -1;
       player.frames = [];
       player.meta = null;
+      player.roster = null;
 
       // 顶栏的两个计数是"在播/已结束"，回放模式下没有意义
       const stats = document.querySelector('.topbar-stats');
@@ -2468,10 +3814,11 @@
       // `?replay=list`：进回放模式，但先不加载具体一条——实时页面的"回放"
       // 入口用的就是这个。没有它，录制只能靠手工构造 id 才找得到。
       if (id === 'list') {
-        await loadReplayList();
-        document.getElementById('stage').innerHTML = renderReplayBlank(
+        await loadReplayList(request);
+        if (request !== replayRequestSeq) return;
+        resetReplayStage(
           view.replayProblem,
-          '读取录制列表失败',
+          view.replayProblem == null ? undefined : '读取录制列表失败',
         );
         updateReplayBar();
         return;
@@ -2481,18 +3828,22 @@
       try {
         body = await adminFetch(`${API.replays}/${encodeURIComponent(id)}`);
       } catch (error) {
-        document.getElementById('stage').innerHTML = renderReplayBlank(error.message);
+        if (request !== replayRequestSeq) return;
+        resetReplayStage(error.message);
         updateReplayBar();
         return;
       }
+      if (request !== replayRequestSeq) return;
       player.meta = body.meta ?? null;
       player.frames = Array.isArray(body.frames) ? body.frames : [];
       if (player.meta == null || !player.frames.length) {
-        document.getElementById('stage').innerHTML = renderReplayBlank('这条录制里没有帧');
+        resetReplayStage('这条录制里没有帧');
         updateReplayBar();
         return;
       }
-      await loadReplayList();
+      view.replayFailure = null;
+      await loadReplayList(request);
+      if (request !== replayRequestSeq) return;
       applyReplayFrame(true);
       player.playing = true;
       startReplayClock();
@@ -2502,13 +3853,15 @@
       updateReplayBar();
     }
 
-    async function loadReplayList() {
+    async function loadReplayList(request = replayRequestSeq) {
       let problem = null;
       try {
         const body = await adminFetch(API.replays);
+        if (request !== replayRequestSeq) return;
         view.replays = Array.isArray(body.replays) ? body.replays : [];
         view.recording = body.recording !== false;
       } catch (error) {
+        if (request !== replayRequestSeq) return;
         // 403 / 断网不能显示成"还没录过"：那会让人去等一局打完，而不是去要 token
         view.replays = [];
         problem = error.message;
@@ -2554,7 +3907,13 @@
     </div>`).join('');
       for (const item of list.querySelectorAll('[data-replay]')) {
         const open = () => {
-          if (item.dataset.replay !== player.id) enterReplay(item.dataset.replay);
+          if (
+            item.dataset.replay !== player.id
+            || player.meta == null
+            || player.frames.length === 0
+          ) {
+            enterReplay(item.dataset.replay);
+          }
         };
         item.addEventListener('click', open);
         item.addEventListener('keydown', (event) => {
@@ -2718,6 +4077,18 @@
       // 回放模式的画面由播放游标决定，回到标签页不该去拉实时列表
       if (!document.hidden && player.id == null) refresh();
     });
+
+    // 画布尺寸跟着窗口走。`ResizeObserver` 而不是 `window.resize`：分栏、
+    // 侧栏折叠都会改画布大小，而窗口尺寸可以没变。
+    venue.canvas = document.getElementById('venue-canvas');
+    if (typeof ResizeObserver === 'function') {
+      venue.observer = new ResizeObserver(() => {
+        if (venue.scene == null) return;
+        // 与镜头缓动、新场景一样排进单飞队列；图集已烘好时 CPU 路径仍同步画。
+        void requestPaint();
+      });
+      venue.observer.observe(venue.canvas);
+    }
 
     // 开关的初始状态也要同步：`?mask=1` 打开的页面如果按钮还是"已开启"的
     // 高亮，人第一眼就会以为牌面是被藏起来了还是没藏。

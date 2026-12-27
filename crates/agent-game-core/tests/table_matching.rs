@@ -16,9 +16,10 @@
 
 use std::time::Instant;
 
+use agent_game_server_core::games::{liars_dice, texas_holdem};
 use agent_game_server_core::testing::DummyEngine;
 use agent_game_server_core::{
-    BoxedEngine, Config, CreateParams, GameManager, GameMeta, PlayerMode, Registry,
+    BoxedEngine, Config, CreateParams, GameEngine, GameManager, GameMeta, PlayerMode, Registry,
 };
 use serde_json::{Value, json};
 
@@ -34,6 +35,59 @@ fn params(value: Value) -> CreateParams {
     match value {
         Value::Object(map) => CreateParams::new(map),
         _ => CreateParams::new(serde_json::Map::new()),
+    }
+}
+
+#[test]
+fn builtin_multiplayer_engines_report_the_configured_seat_capacity() {
+    let liars = liars_dice::LiarsDiceEngine::new(
+        &params(json!({"player_count": 4, "dice_per_player": 2})),
+        &Config::default(),
+    )
+    .unwrap();
+    assert_eq!(liars.seat_capacity(), Some(4));
+
+    let texas = texas_holdem::TexasHoldemEngine::new(
+        &params(json!({"player_count": 8})),
+        &Config::default(),
+    )
+    .unwrap();
+    assert_eq!(texas.seat_capacity(), Some(8));
+}
+
+#[test]
+fn both_builtin_multiplayer_join_tools_require_the_profile_fields() {
+    for (game_type, tools) in [
+        ("liars_dice", liars_dice::tools()),
+        ("texas_holdem", texas_holdem::tools()),
+    ] {
+        let join = tools
+            .iter()
+            .find(|spec| spec.name == format!("{game_type}_join"))
+            .expect("多人引擎必须声明 join 工具");
+        assert_eq!(
+            join.input_schema["required"],
+            json!(["nickname", "avatar_svg"]),
+            "{game_type} 的 join 必须把名片两个字段列为 required"
+        );
+        let properties = join.input_schema["properties"]
+            .as_object()
+            .expect("join schema 必须有 properties");
+        assert!(
+            properties.contains_key("nickname") && properties.contains_key("avatar_svg"),
+            "{game_type} 的 join schema 缺名片字段"
+        );
+        assert!(
+            !properties.contains_key("player_name"),
+            "{game_type} 的 join 不应再暴露旧字段 player_name"
+        );
+        if game_type == "liars_dice" {
+            assert_eq!(properties["player_count"]["minimum"], json!(2));
+            assert_eq!(
+                properties["player_count"]["maximum"],
+                json!(liars_dice::MAX_PLAYER_COUNT)
+            );
+        }
     }
 }
 
@@ -178,6 +232,37 @@ async fn the_setup_fingerprint_excludes_identity_and_action_fields() {
     // 真正的配置项必须留下来，否则"不同规格的桌子"就分不开了
     assert_eq!(setup.get("player_count"), Some(&Value::from(4)));
     assert_eq!(setup.get("dice_per_player"), Some(&Value::from(2)));
+}
+
+#[tokio::test]
+async fn every_profile_key_stays_out_of_the_setup() {
+    // 名片字段是**入场动作**的参数，不是建桌配置：留在 `setup` 里，第二个人换个
+    // 昵称就会被判成参数不兼容，两个想坐同一桌的人各开一桌（AGENTS.md 第 20 条）。
+    //
+    // 用例遍历 `PROFILE_KEYS` 而不是写死两个键名：那份常量是"名片字段"的唯一定义，
+    // 以后再加一个字段，这一条自动覆盖。它只走 `GameManager::create`，覆盖
+    // `lobby.rs` 的剔除；REST 与 MCP 的 join 预校验另有自己的 `PROFILE_KEYS` 循环，
+    // 那两处需要入口级用例才能单独钉住，不能由这一条代替。
+    let manager = GameManager::new(dice_registry(), Config::default());
+    let mut body = serde_json::Map::new();
+    for key in agent_game_server_core::profile::PROFILE_KEYS {
+        body.insert(key.to_owned(), Value::from("x"));
+    }
+    body.insert("player_count".to_owned(), Value::from(2));
+
+    let session = manager
+        .create("liars_dice", CreateParams::new(body), Instant::now())
+        .await
+        .unwrap();
+
+    for key in agent_game_server_core::profile::PROFILE_KEYS {
+        assert!(
+            session.setup.get(key).is_none(),
+            "{key} 不该进建桌配置: {:?}",
+            session.setup.raw
+        );
+    }
+    assert_eq!(session.setup.get("player_count"), Some(&Value::from(2)));
 }
 
 #[tokio::test]

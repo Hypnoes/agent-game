@@ -39,6 +39,12 @@ const PROMPT_TOML: &str = include_str!("../../assets/liars_dice_prompts.toml");
 /// 大厅匹配超时。
 const LOBBY_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// 一局大话骰允许的人数上限。
+///
+/// `player_count` 同时驱动等待座位与观战页的席位循环；只有下限时，一个
+/// `player_count = i64::MAX` 的请求就能让观战页卡死。16 已远超游戏的正常牌局。
+pub const MAX_PLAYER_COUNT: usize = 16;
+
 fn shared_prompts() -> &'static PromptStore {
     static PROMPTS: OnceLock<PromptStore> = OnceLock::new();
     PROMPTS.get_or_init(|| PromptStore::new(PROMPT_TOML))
@@ -360,7 +366,7 @@ impl LiarsDiceEngine {
     /// 从创建参数造一局。
     ///
     /// # Errors
-    /// `player_count < 2`、`dice_per_player < 1`、或类型不对。
+    /// `player_count` 不在 `2..=MAX_PLAYER_COUNT`、`dice_per_player < 1`、或类型不对。
     pub fn new(params: &CreateParams, config: &Config) -> Result<Self, String> {
         let player_count = params
             .get_i64("player_count")?
@@ -369,9 +375,9 @@ impl LiarsDiceEngine {
             .get_i64("dice_per_player")?
             .map_or(5, |value| usize::try_from(value).unwrap_or(0));
 
-        if player_count < 2 {
+        if !(2..=MAX_PLAYER_COUNT).contains(&player_count) {
             return Err(format!(
-                "player_count 必须是 ≥ 2 的整数，收到: {player_count}"
+                "player_count 必须是 2 到 {MAX_PLAYER_COUNT} 的整数，收到: {player_count}"
             ));
         }
         if dice_per_player < 1 {
@@ -1063,9 +1069,10 @@ impl LiarsDiceEngine {
 
         match self.phase {
             Phase::Finished => {
-                // 走 `player_name()` 而不是直接读 `player.name`：重名时它会给
-                // 补上 `#index`。这里写裸名字会让标题行「X 获胜」与下面的
-                // 「出局: Y#0」处于两种命名风格，读者仍然对不上号。
+                // 走 `player_name()` 而不是直接读 `player.name`：引擎层允许重名（框架
+                // 层已按昵称去重，见 AGENTS.md 第 20 条），重名时它会给名字补上
+                // `#index`。这里写裸名字会让标题行「X 获胜」与下面的「出局: Y#0」
+                // 处于两种命名风格，读者仍然对不上号。
                 let winner = self
                     .winner
                     .map_or_else(|| "?".to_owned(), |index| self.player_name(index));
@@ -1256,6 +1263,10 @@ impl GameEngine for LiarsDiceEngine {
         PlayerMode::Multi
     }
 
+    fn seat_capacity(&self) -> Option<usize> {
+        Some(self.player_count)
+    }
+
     fn finished_states(&self) -> &'static [&'static str] {
         &["finished"]
     }
@@ -1371,7 +1382,9 @@ impl GameEngine for LiarsDiceEngine {
                     map.insert("needed".to_owned(), Value::from(self.player_count));
                     map.insert(
                         "reconnected".to_owned(),
-                        Value::Bool(token.is_some_and(|token| !token.is_empty())),
+                        Value::Bool(token.is_some_and(|token| {
+                            !token.is_empty() && self.players[index].token == token
+                        })),
                     );
                 }
                 view.prompt = format!(
@@ -1487,13 +1500,24 @@ pub fn tools() -> Vec<agent_game_server_domain::game::ToolSpec> {
     vec![
         ToolSpec::new(
             "liars_dice_join",
-            "加入大话骰（吹牛/撒谎骰子）匹配队列。只需提供名字，服务器自动匹配对手。\
-                 如果之前断线，传入 player_token 可重连回原有对局。每人5颗骰子，1是百搭。\
-                 返回玩家编号和游戏状态。",
+            "加入大话骰（吹牛/撒谎骰子）匹配队列。必须提供 nickname 与 avatar_svg，\
+                 服务器自动匹配对手。如果之前断线，传入 player_token 可重连回原有对局。\
+                 每人5颗骰子，1是百搭。返回玩家编号、身份 token 与游戏状态。",
             json!({
                 "type": "object",
                 "properties": {
-                    "player_name": {"type": "string", "description": "你的名字"},
+                    "nickname": {
+                        "type": "string",
+                        "description": "座位卡上的昵称（1-24 个字符，同一张桌上唯一）。\
+                                      它同时是你的 player_name：事件流与提示词里都用它。",
+                    },
+                    "avatar_svg": {
+                        "type": "string",
+                        "description": "你画的 SVG 头像，观战厅的座位章用它。必须是 <svg viewBox=...> \
+                                      根元素，只允许 g/path/circle/ellipse/rect/line/polyline/polygon \
+                                      与 fill/stroke/transform 等少量属性；不接受脚本、事件属性、\
+                                      外链与文本节点。拿不到图就画几个圆。",
+                    },
                     "player_token": {
                         "type": "string",
                         "description": "断线重连时传入之前的 token",
@@ -1501,8 +1525,9 @@ pub fn tools() -> Vec<agent_game_server_domain::game::ToolSpec> {
                     // 建桌参数：同桌的所有玩家必须传一致的值，否则会各开一桌。
                     "player_count": {
                         "type": "integer",
-                        "description": "这一桌几个人（默认 2，至少 2）。同桌的所有玩家必须传同一个值。",
+                        "description": "这一桌几个人（默认 2，范围 2 到 16）。同桌的所有玩家必须传同一个值。",
                         "minimum": 2,
+                        "maximum": MAX_PLAYER_COUNT,
                         "default": 2,
                     },
                     "dice_per_player": {
@@ -1512,7 +1537,7 @@ pub fn tools() -> Vec<agent_game_server_domain::game::ToolSpec> {
                         "default": 5,
                     },
                 },
-                "required": ["player_name"],
+                "required": ["nickname", "avatar_svg"],
             }),
         ),
         ToolSpec::new(
@@ -1690,6 +1715,42 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_token_opens_a_new_seat_and_reports_not_reconnected() {
+        let mut engine = engine_with(3, 3);
+        let first = engine
+            .handle_action(
+                "join",
+                ActionParams::new({
+                    let mut raw = serde_json::Map::new();
+                    raw.insert("player_name".to_owned(), Value::from("Alice"));
+                    raw
+                }),
+            )
+            .unwrap();
+        let first_token = first.private["player_token"].clone();
+
+        let view = engine
+            .handle_action(
+                "join",
+                ActionParams::new({
+                    let mut raw = serde_json::Map::new();
+                    raw.insert("player_name".to_owned(), Value::from("Bob"));
+                    raw.insert("player_token".to_owned(), Value::from("stale-token"));
+                    raw
+                }),
+            )
+            .unwrap();
+        assert_eq!(view.private["player_index"], Value::from(1));
+        assert_eq!(
+            view.private["reconnected"],
+            Value::Bool(false),
+            "没有命中座位的 token 不是重连"
+        );
+        assert_ne!(view.private["player_token"], first_token);
+        assert_eq!(engine.players.len(), 2);
+    }
+
+    #[test]
     fn invalid_setup_is_rejected() {
         assert!(
             LiarsDiceEngine::new(
@@ -1713,6 +1774,19 @@ mod tests {
             )
             .is_err()
         );
+        let mut over = serde_json::Map::new();
+        over.insert(
+            "player_count".to_owned(),
+            Value::from(MAX_PLAYER_COUNT as i64 + 1),
+        );
+        let error = LiarsDiceEngine::new(&CreateParams::new(over), &Config::default())
+            .expect_err("超过人数上限必须拒绝");
+        assert!(
+            error.contains(&MAX_PLAYER_COUNT.to_string()),
+            "报错要给出允许的上限: {error}"
+        );
+        let at_limit = engine_with(MAX_PLAYER_COUNT, 1);
+        assert_eq!(at_limit.player_count(), MAX_PLAYER_COUNT);
     }
 
     // ── 百搭规则 ──
