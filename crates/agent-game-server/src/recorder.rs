@@ -30,8 +30,11 @@ pub const REPLAY_SUFFIX: &str = "jsonl";
 #[derive(Debug)]
 struct Sink {
     writer: BufWriter<File>,
-    /// 上次写下的状态签名：一样就不再写帧。
+    /// 上次写下的签名（状态 + 座位卡）：一样就不再写帧。
     signature: String,
+    /// 上次写进帧里的座位卡（JSON 文本）。头像换了一张也是变化，但座位卡不该
+    /// 每帧都重抄一遍——一套 8 张头像有几十 KB，几百帧就是几十 MB。
+    roster: Option<String>,
     seq: u64,
 }
 
@@ -94,8 +97,10 @@ impl Recorder {
                 tracing::warn!(session_id = %row.session_id, "录制跳过：状态无法序列化");
                 continue;
             };
+            let roster = row.roster_json();
+            let roster_text = serde_json::to_string(&roster).unwrap_or_default();
             let t = elapsed.saturating_sub(row.created_at_ms);
-            if let Err(error) = self.append(&row, t, anchor, &body) {
+            if let Err(error) = self.append(&row, t, anchor, (&body, &roster_text)) {
                 tracing::warn!(
                     session_id = %row.session_id,
                     %error,
@@ -120,12 +125,15 @@ impl Recorder {
     }
 
     /// 追加一帧；首次见到这个 session 时先写 meta 行。
+    ///
+    /// `body` 是 `(state 文本, 座位卡文本)`。座位卡的文本只在与上一帧不同时
+    /// 写进帧里——读取方沿用上一帧的那一份（见 `docs/client.md`）。
     fn append(
         &self,
         row: &SessionSnapshot,
         t: u128,
         anchor_ms: u128,
-        body: &str,
+        (body, roster_text): (&str, &str),
     ) -> std::io::Result<()> {
         let mut sinks = self
             .sinks
@@ -172,6 +180,8 @@ impl Recorder {
                 "display_name": row.display_name,
                 // 该局的绝对开局时刻：观察者靠它把 `t` 换算成墙钟
                 "started_at_unix_ms": anchor_ms.saturating_add(row.created_at_ms),
+                // 座位数是这张桌子的常量，一次说清；座位卡会变，所以住在帧里。
+                "capacity": row.capacity,
             });
             writeln!(writer, "{meta}")?;
             sinks.insert(
@@ -179,6 +189,7 @@ impl Recorder {
                 Sink {
                     writer,
                     signature: String::new(),
+                    roster: None,
                     seq: 0,
                 },
             );
@@ -187,7 +198,9 @@ impl Recorder {
         let Some(sink) = sinks.get_mut(&row.session_id) else {
             return Ok(());
         };
-        if sink.signature == body {
+        // 签名覆盖状态与座位卡：只换头像不改变牌局，观战方却该看到新的座位卡。
+        let signature = format!("{body}\u{1f}{roster_text}");
+        if sink.signature == signature {
             // 状态没变：这一轮不写。否则每次轮询都会多一帧同样的画面。
             return Ok(());
         }
@@ -195,12 +208,18 @@ impl Recorder {
         // 签名记成"写过"，同一个状态从此再也不会落盘——丢的不是这一帧，
         // 而是这个状态的整条后续。
         let next_seq = sink.seq + 1;
-        let frame = json!({ "t": t, "seq": next_seq, "state": row.state });
+        let mut frame = json!({ "t": t, "seq": next_seq, "state": row.state });
+        if sink.roster.as_deref() != Some(roster_text)
+            && let Value::Object(ref mut map) = frame
+        {
+            // 座位卡只在变化时出现：它是"谁能看到谁"的事实，不随牌局每帧重抄。
+            map.insert("roster".to_owned(), row.roster_json());
+        }
         let line = serde_json::to_string(&frame).map_err(std::io::Error::other)?;
         writeln!(sink.writer, "{line}")?;
         sink.writer.flush()?;
-        sink.signature.clear();
-        sink.signature.push_str(body);
+        sink.signature = signature;
+        sink.roster = Some(roster_text.to_owned());
         sink.seq = next_seq;
         Ok(())
     }
@@ -221,7 +240,8 @@ pub fn replay_id_is_valid(id: &str) -> bool {
 
 /// 读一个录制文件，返回 `(meta, frames)`。
 ///
-/// `frames` 是**原始行**拼出的数组（`{t, seq, state}`），由调用方决定怎么用。
+/// `frames` 是**原始行**拼出的数组（`{t, seq, state}`，座位卡变化时多一个
+/// `roster`），由调用方决定怎么用。
 /// 单文件上限 `max_bytes`：录制是给复盘用的，不是给日志归档用的，读一个
 /// 几百 MB 的文件只会把服务卡住。
 ///

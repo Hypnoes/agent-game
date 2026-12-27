@@ -209,6 +209,11 @@ exclude_re = [
     # （那个变异会被 `a_raise_cannot_exceed_the_stack` 的提示词断言杀死）。
     "replace > with >= in TexasHoldemEngine::legal_actions$",
 
+    # `Card::from_glyph` 的 12 号槽位（Knight）显式返回 `None`，与末尾的
+    # `_ => return None` 行为完全相同：删掉专属臂只让它落到通配臂，仍是
+    # 一张不可玩的牌。
+    "delete match arm 12 in Card::from_glyph",
+
     # `advance_after_betting` 的 `actable >= 2 && pending.any()` 改成 `||`：
     # `open_street` 刚把每个可行动玩家都置为 pending，所以只要 `actable >= 2`，
     # pending 就必然非空；该合取在可达状态上等价于单看 `actable >= 2`。

@@ -231,6 +231,9 @@ pub async fn act(
         let mut setup = params.clone();
         setup.remove("player_name");
         setup.remove("player_token");
+        for key in agent_game_server_core::profile::PROFILE_KEYS {
+            setup.remove(key);
+        }
         let setup = CreateParams::new(setup);
         if let Some(meta) = state.manager.registry().get(session.game_type)
             && let Some(validate) = meta.validate_create

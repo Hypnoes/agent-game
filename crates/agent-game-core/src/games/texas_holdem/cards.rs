@@ -404,6 +404,37 @@ mod tests {
     }
 
     #[test]
+    fn every_suit_symbol_and_rank_label_is_stable() {
+        // `Suit::symbol` 是公开的单字符形式；四个花色都要各归其位，
+        // 任何一项退回默认字符都无法被原来的牌面往返测试发现（牌面走 Unicode）。
+        assert_eq!(Suit::Clubs.symbol(), 'c');
+        assert_eq!(Suit::Diamonds.symbol(), 'd');
+        assert_eq!(Suit::Hearts.symbol(), 'h');
+        assert_eq!(Suit::Spades.symbol(), 's');
+        // 点数文本要覆盖每一个可玩点数；删掉任一条 match 臂都会落到 `?`。
+        let labels = [
+            (2, "2"),
+            (3, "3"),
+            (4, "4"),
+            (5, "5"),
+            (6, "6"),
+            (7, "7"),
+            (8, "8"),
+            (9, "9"),
+            (10, "T"),
+            (11, "J"),
+            (12, "Q"),
+            (13, "K"),
+            (14, "A"),
+        ];
+        for (rank, expected) in labels {
+            assert_eq!(rank_text(rank), expected, "rank {rank}");
+        }
+        assert_eq!(rank_text(1), "?");
+        assert_eq!(rank_text(15), "?");
+    }
+
+    #[test]
     fn parsing_is_case_insensitive_but_else_strict() {
         let ace_of_spades = Card::new(14, Suit::Spades).unwrap();
         assert_eq!(Card::parse("as"), Some(ace_of_spades));

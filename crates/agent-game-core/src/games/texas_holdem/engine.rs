@@ -2034,6 +2034,10 @@ impl GameEngine for TexasHoldemEngine {
         PlayerMode::Multi
     }
 
+    fn seat_capacity(&self) -> Option<usize> {
+        Some(self.config.player_count)
+    }
+
     fn finished_states(&self) -> &'static [&'static str] {
         &["finished"]
     }
@@ -2243,7 +2247,18 @@ pub fn tools() -> Vec<ToolSpec> {
             json!({
                 "type": "object",
                 "properties": {
-                    "player_name": {"type": "string", "description": "你的名字"},
+                    "nickname": {
+                        "type": "string",
+                        "description": "座位卡上的昵称（1-24 个字符，同一张桌上唯一）。\
+                                      它同时是你的 player_name：事件流与提示词里都用它。",
+                    },
+                    "avatar_svg": {
+                        "type": "string",
+                        "description": "你画的 SVG 头像，观战厅的座位章用它。必须是 <svg viewBox=...> \
+                                      根元素，只允许 g/path/circle/ellipse/rect/line/polyline/polygon \
+                                      与 fill/stroke/transform 等少量属性；不接受脚本、事件属性、\
+                                      外链与文本节点。拿不到图就画几个圆。",
+                    },
                     "player_token": {
                         "type": "string",
                         "description": "断线重连时传入之前的 token",
@@ -2263,7 +2278,7 @@ pub fn tools() -> Vec<ToolSpec> {
                         "default": 100,
                     },
                 },
-                "required": ["player_name"],
+                "required": ["nickname", "avatar_svg"],
             }),
         ),
         ToolSpec::new(
@@ -2732,6 +2747,32 @@ mod tests {
             "第一手与第二手的结算牌面必须不同"
         );
         assert_eq!(first.hand_no, 3, "两手结束后应进入第三手");
+    }
+
+    #[test]
+    fn hand_seed_matches_splitmix64_reference_vectors() {
+        // 混合步骤里的每一个异或与右移都决定下一手洗出什么牌。这里用独立算出的
+        // splitmix64 向量钉住输出，改掉任一步都会让下一手牌序无感知地漂移。
+        for (base, hand_no, expected) in [
+            (0_u64, 1_u32, 0xe220_a839_7b1d_cdaf_u64),
+            (0x1234_5678_9abc_def0, 7, 0x6623_9e8c_309a_282b),
+            (u64::MAX, 5, 0xb4a0_472e_5780_69ae),
+        ] {
+            assert_eq!(
+                hand_seed(base, hand_no),
+                expected,
+                "base={base:#x} hand_no={hand_no}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_accessors_return_the_configured_blinds_not_constants() {
+        // 规则测试会把小盲改成 10；表访问器必须返回这一桌实际用的盲注，
+        // 不能永远返回生产默认的 1。
+        let table = table_engine(2, 1000, 10, 20, 1).table();
+        assert_eq!(table.small_blind(), 10);
+        assert_eq!(table.big_blind(), 20);
     }
 
     #[test]
@@ -4128,7 +4169,10 @@ mod tests {
         let prompt = state(&mut engine, &players[0]).unwrap().prompt;
         assert!(prompt.contains("对局结束"), "{prompt}");
         assert!(prompt.contains("P0"), "{prompt}");
-        assert!(prompt.contains("1100"), "终局提示词要带最终筹码: {prompt}");
+        assert!(
+            prompt.contains("最终筹码: 0:P0 1100 | 1:P1 900"),
+            "终局提示词要带最终筹码: {prompt}"
+        );
     }
 
     #[test]
@@ -4477,12 +4521,18 @@ mod tests {
         assert_eq!(
             keys,
             vec![
+                "avatar_svg",
+                "nickname",
                 "player_count",
-                "player_name",
                 "player_token",
                 "starting_stack_bb"
             ],
-            "join schema 不能重新暴露旧参数或 seed"
+            "join schema 不能重新暴露旧参数或 seed（名字只剩 nickname 一个）"
+        );
+        assert_eq!(
+            join_tool.input_schema["required"],
+            json!(["nickname", "avatar_svg"]),
+            "join 必须把名片两个字段都列为 required"
         );
         assert_eq!(properties["player_count"]["minimum"], 2);
         assert_eq!(properties["player_count"]["maximum"], 8);

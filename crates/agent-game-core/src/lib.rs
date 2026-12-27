@@ -39,6 +39,13 @@ pub mod games;
 // 会逐个把它们 import 一遍。
 pub use agent_game_server_infra::{budget, config, error, identity, prompt, signal, wait};
 
+/// 名片（昵称 + 头像）。
+///
+/// 这不是历史兼容路径，而是**有意的对外出口**：`server` 与 `mcp` 两个传输层
+/// 只依赖本 crate，不直接依赖 `infra`；它们要读 `PROFILE_KEYS` 只能从这里拿。
+/// 领域层自己仍从 `agent_game_server_infra::profile` 读，别在那边绕一圈。
+pub use agent_game_server_infra::profile;
+
 /// 旧路径 `core::engine` 的别名。引擎协议现在住在 `domain::game`。
 pub mod engine {
     pub use agent_game_server_domain::game::*;
@@ -46,6 +53,7 @@ pub mod engine {
     // `infra` crate 的类型，不是 `domain::game` 的。通配再导出带不出它们
     // （`use` 进来的名字不是 `pub`），必须显式转发。
     pub use agent_game_server_infra::params::{ActionParams, CreateParams};
+    pub use agent_game_server_infra::profile::PlayerCard;
 }
 
 /// 旧路径 `core::domain`（若曾有人引用）。已在 `agent-game-server-domain` crate。
@@ -85,6 +93,7 @@ pub use agent_game_server_domain::supervisor::GameManager;
 pub use agent_game_server_infra::config::Config;
 pub use agent_game_server_infra::error::{EngineError, SessionNotFound};
 pub use agent_game_server_infra::params::{ActionParams, CreateParams};
+pub use agent_game_server_infra::profile::PlayerCard;
 pub use agent_game_server_infra::prompt::{Ctx, PromptStore};
 pub use agent_game_server_infra::signal::{ChangeSignal, WaitOutcome};
 

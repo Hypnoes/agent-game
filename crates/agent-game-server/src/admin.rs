@@ -363,13 +363,21 @@ mod tests {
         // 回放模式换成录制列表与录制详情。舞台不读 `/games/{id}`——列表已经
         // 带回同一份 `state`，多打一个接口只会多一处"两边不一致"。
         let code = code();
+        // 方法名按**带引号的字面量**查，不按裸词查：WebGPU 的
+        // `GPUTextureUsage` 里含 `PUT`，裸词匹配会把一条正确的用法报成写请求。
+        // 而一个 HTTP 方法在源码里只可能是字符串字面量——引号反而更准。
         for forbidden in [
             "/actions",
             "prompts/reload",
-            "POST",
-            "PUT",
-            "PATCH",
-            "DELETE",
+            "'POST'",
+            "\"POST\"",
+            "'PUT'",
+            "\"PUT\"",
+            "'PATCH'",
+            "\"PATCH\"",
+            "'DELETE'",
+            "\"DELETE\"",
+            "method:",
         ] {
             assert!(
                 !code.contains(forbidden),
@@ -483,13 +491,17 @@ mod tests {
         // 正向：每个来自 Agent 的字符串都在调用点整体转义。
         for escaped in [
             "esc(sid)",
-            "esc(seat.name)",
-            // 叫数横幅的留言：规范位置是 `last_message`，`call.message` 只是兼容
-            // 自己把留言塞进 current_call 的引擎；两者都直接来自 Agent。
-            "esc(sayText)",
+            // 事件流里的"谁"：`item.who` 来自引擎，没有就退回座位名（引擎给的
+            // `players`）。
+            "esc(who)",
+            // 聊天式留言与引擎的记录文案。
             "esc(item.note)",
-            "esc(seat.last)",
+            // 摊牌与收池里的座位名。
+            "esc(name)",
+            // 左栏摘要（纯文本，由 `esc` 整体包住）。
             "esc(railSummary(game))",
+            // 错误文案：fetch 失败的消息里可能带着响应体片段。
+            "esc(error.message)",
         ] {
             assert!(DASHBOARD.contains(escaped), "缺少转义点 {escaped}");
         }
@@ -497,6 +509,22 @@ mod tests {
             DASHBOARD.contains("state.last_message"),
             "叫数横幅必须读引擎给的 last_message"
         );
+        // 大厅里的文字走 `fillText`（画布），它不解析标记，因此不需要 esc——
+        // 但"文字不进 HTML"这件事必须成立：场景项只能是数据，不能是 HTML
+        // 字符串。这条断言盯住 `buildScene` 里没有 `<span` / `<div`。
+        // 切片的取法是 `next()`：按 `function` 切开后**第一段**才是它自己的函数体，
+        // 取 `nth(1)` 会落到后面那个函数上——断言就盯着别人的代码了。
+        let scene = DASHBOARD
+            .split("function buildScene(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    function ").next())
+            .expect("必须有 buildScene");
+        for forbidden in ["<span", "<div", "innerHTML"] {
+            assert!(
+                !scene.contains(forbidden),
+                "场景里不该出现 HTML（{forbidden}）——大厅的画布只吃数据"
+            );
+        }
         // 事件流的正文走 `richText`：它把牌面字符换成画出来的牌，**其余部分**
         // 必须逐段 esc。少一个 `esc(buffer)` 就等于把整段引擎文案裸插进页面。
         assert!(
@@ -542,8 +570,9 @@ mod tests {
     #[test]
     fn the_spectator_page_reads_only_the_documented_envelope() {
         // 页面依赖的契约只有这些：列表信封的 `games`、每局的
-        // `session_id` / `display_name` / `game_type` / `state` / `created_at`。
-        // 多依赖一项都是耦合，少一项就画不出舞台标题或开局时间。
+        // `session_id` / `display_name` / `game_type` / `state` / `created_at`，
+        // 以及大厅要用的座位卡 `roster` 与座位数 `capacity`。
+        // 多依赖一项都是耦合，少一项就画不出座位卡或空位。
         for required in [
             "body.games",
             "body.process_started_at",
@@ -552,10 +581,63 @@ mod tests {
             "game.game_type",
             "game.state",
             "game.created_at",
+            "game.roster",
+            "game.capacity",
         ] {
             assert!(DASHBOARD.contains(required), "页面缺少对 {required} 的读取");
         }
         // 旧字段 `game_name` 已不存在，页面不该再读它
         assert!(!DASHBOARD.contains("game_name"), "不该读旧字段 game_name");
+    }
+
+    #[test]
+    fn the_venue_renders_on_the_gpu_and_falls_back_to_the_cpu() {
+        // 大厅的主路径是 WebGPU：没有它就没有"牌桌"这件事。降级路径同样必须在
+        // 页面里存在——一台没有 GPU 的机器上，观战页不能是一片空白。
+        for required in [
+            "navigator.gpu",
+            "requestAdapter",
+            "getContext('webgpu')",
+            "createRenderPipeline",
+            "createShaderModule",
+            "copyExternalImageToTexture",
+            // 降级后端
+            "getContext('2d')",
+            // 场景是纯函数：两份渲染器吃同一份数据，否则"有没有 GPU"就成了两种页面
+            "function buildScene(",
+            "function instancesOf(",
+            "function bakeAtlas(",
+        ] {
+            assert!(DASHBOARD.contains(required), "大厅缺少 {required}");
+        }
+        // 场景按座位数摆位，不按游戏名分支。
+        assert!(DASHBOARD.contains("function seatLayout("));
+        assert!(DASHBOARD.contains("function slotCount("));
+        // 头像走 `<img>`/`ImageBitmap`，绝不把 SVG 插进 DOM。
+        assert!(DASHBOARD.contains("createImageBitmap"), "头像必须走位图");
+        assert!(
+            !DASHBOARD.contains("innerHTML += svg") && !DASHBOARD.contains("svg\" +"),
+            "头像 SVG 不能被拼进 HTML"
+        );
+        assert!(
+            DASHBOARD.contains("data:image/svg+xml"),
+            "头像必须以 data URI 交给位图解码"
+        );
+    }
+
+    #[test]
+    fn the_venue_never_puts_a_nickname_into_markup() {
+        // 昵称来自 Agent。画布上它是 `fillText` 的参数（不解析标记），HTML 上它
+        // 必须过 `esc(`。这条盯住"座位卡只走画布"这一步没被谁改回 innerHTML。
+        let card = DASHBOARD
+            .split("function seatLabel(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    function ").next())
+            .expect("必须有 seatLabel");
+        for forbidden in ["<span", "<div", "innerHTML"] {
+            assert!(!card.contains(forbidden), "座位名不该进 HTML：{forbidden}");
+        }
+        // 昵称只在画布上出现一次名字牌，且那一条是 `kind: 'text'`。
+        assert!(DASHBOARD.contains("kind: 'text'"), "座位卡必须是画布文本项");
     }
 }
